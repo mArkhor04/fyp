@@ -79,6 +79,7 @@ class HNAlgoliaCollector(Collector):
                     text=text,
                     author=c.get("author"),
                     posted_at=from_unix(c.get("created_at_i")),
+                    date_source="platform_created",
                     extra={"thread": story.get("title"), "thread_id": story_id, "thread_kind": thread_key},
                 )
             page += 1

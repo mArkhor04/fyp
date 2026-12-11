@@ -3,10 +3,12 @@ import { api } from "./api.js";
 import Overview from "./Overview.jsx";
 import LeadReview from "./LeadReview.jsx";
 import Sources from "./Sources.jsx";
+import Publishing from "./Publishing.jsx";
 
 const TABS = [
   ["review", "Lead review"],
   ["overview", "Overview"],
+  ["publishing", "Publishing"],
   ["sources", "Sources & compliance"],
 ];
 
@@ -39,7 +41,7 @@ export default function App() {
     <div className="app">
       <header className="topbar">
         <div className="brand">
-          <span className="dot" /> Lead Discovery <small>FYDP · v0.3</small>
+          <span className="dot" /> Lead Discovery <small>FYDP · v0.4</small>
         </div>
         <nav>
           {TABS.map(([k, l]) => (
@@ -58,11 +60,13 @@ export default function App() {
           <button onClick={() => run(api.collect, "Collection")}>Run collection</button>
           <button onClick={() => run(() => api.score(false), "Scoring")}>Score new</button>
           <a className="btn ghost" href={api.exportUrl}>Export labels</a>
+          <a className="btn ghost" href={api.leadsExportUrl}>Export leads</a>
         </div>
       </header>
       <main>
         {tab === "review" && <LeadReview reviewer={reviewer} notify={notify} />}
         {tab === "overview" && <Overview />}
+        {tab === "publishing" && <Publishing notify={notify} />}
         {tab === "sources" && <Sources notify={notify} />}
       </main>
       {toast && <div className={`toast ${toast.kind}`}>{toast.msg}</div>}

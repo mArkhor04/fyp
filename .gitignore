@@ -8,3 +8,6 @@ frontend/dist/
 .pytest_cache/
 audit_sample.csv
 labels.csv
+# service-account keys and other credentials
+*service-account*.json
+*-sa-key.json

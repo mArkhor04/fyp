@@ -1,7 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "./api.js";
 
-const STATUSES = ["", "new", "scored", "qualified", "rejected", "suppressed", "contacted"];
+const STATUSES = ["", "new", "qualified", "uncertain", "scored", "rejected", "expired", "suppressed", "contacted"];
+const CRITERIA = [
+  ["hiring_intent", "Hiring intent", 30],
+  ["service_relevance", "Service relevance", 25],
+  ["project_specificity", "Specificity", 15],
+  ["business_need", "Business need", 15],
+  ["conversion_likelihood", "Conversion", 15],
+];
 
 function fmtDate(s) {
   if (!s) return "—";
@@ -219,6 +226,9 @@ export default function LeadReview({ reviewer, notify }) {
                   )}
                 </div>
                 <p>{detail.score.rationale}</p>
+                {detail.score.assessment?.decision && (
+                  <Assessment a={detail.score.assessment} recencyNow={detail.recency_now} />
+                )}
               </div>
             )}
             <div className="contact">
@@ -230,6 +240,40 @@ export default function LeadReview({ reviewer, notify }) {
           </>
         )}
       </aside>
+    </div>
+  );
+}
+
+function Assessment({ a, recencyNow }) {
+  return (
+    <div className="assessment">
+      <div className="facts">
+        <span className={`decision ${a.decision}`}>{a.decision}</span>
+        <span>{a.intent?.replaceAll("_", " ")}</span>
+        <span>{a.technical_category}</span>
+        <span>confidence {Math.round((a.confidence || 0) * 100)}%</span>
+        <span>
+          published {a.publication_date ? new Date(a.publication_date).toISOString().slice(0, 16).replace("T", " ") + " UTC" : "—"}
+        </span>
+        {recencyNow && !recencyNow.recency_valid && <span className="decision rejected">outside recency window</span>}
+      </div>
+      {a.hiring_evidence && <blockquote className="evidence">“{a.hiring_evidence}”</blockquote>}
+      <table className="criteria">
+        <tbody>
+          {CRITERIA.map(([k, label, max]) => (
+            <tr key={k}>
+              <td>{label}</td>
+              <td>
+                <div className="bar"><div style={{ width: `${((a.criteria?.[k] || 0) / max) * 100}%` }} /></div>
+              </td>
+              <td>{a.criteria?.[k] ?? 0}/{max}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {a.rejection_reasons?.length > 0 && (
+        <ul className="reasons">{a.rejection_reasons.map((r) => <li key={r}>{r}</li>)}</ul>
+      )}
     </div>
   );
 }

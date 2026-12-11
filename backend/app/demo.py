@@ -83,15 +83,16 @@ def seed(db, settings: Settings) -> SourceStats:
     if db.leads.count_documents({}) > 0:
         return SourceStats()
     items = [RawItem(source=src, source_id=sid, url=f"https://demo.test/{src}/{sid}", title=title, text=text,
-                     author=f"user_{sid[0]}{len(text) % 7}", posted_at=_d(age), extra={**extra, "synthetic": True})
+                     author=f"user_{sid[0]}{len(text) % 7}", posted_at=_d(age), date_source="platform_created",
+                     extra={**extra, "synthetic": True})
              for src, sid, title, text, age, extra in POSTS]
-    # Agent-Reach style results: one dated (stored), one undated (rejected by the recency filter)
+    # Agent-Reach style results: one with a page-published date (stored), one undated (rejected)
     items.append(RawItem(source="ar_web_dev_partner", source_id="https://greenroot.test/rfp",
                          url="https://greenroot.test/rfp", title="Greenroot Co-op: RFP for member portal website",
                          text="Greenroot Co-op invites proposals from agencies for a member portal website with "
                               "login, events and payments. Fixed-price contract, remote vendors welcome. "
                               "Proposals due next month. Contact rfp@greenroot.test",
-                         posted_at=_d(3), extra={"synthetic": True, "agent_reach_channel": "web",
+                         posted_at=_d(3), date_source="page_published", extra={"synthetic": True, "agent_reach_channel": "web",
                                                  "collected_via": "agent-reach web search + web read"}))
     items.append(RawItem(source="ar_web_dev_partner", source_id="https://oldsite.test/rfp",
                          url="https://oldsite.test/rfp", title="Website redesign RFP (no date on page)",
@@ -99,7 +100,7 @@ def seed(db, settings: Settings) -> SourceStats:
                          posted_at=None, extra={"synthetic": True, "agent_reach_channel": "web"}))
     report = RunReport(started_at=datetime.now(timezone.utc))
     stats = report.sources.setdefault("demo_seed", SourceStats())
-    process_items(db, settings, items, stats, NearDupIndex(), allow_undated=False)
+    process_items(db, settings, items, stats, NearDupIndex())
     report.finished_at = datetime.now(timezone.utc)
     db.runs.insert_one(report.to_doc())
     return stats

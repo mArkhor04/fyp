@@ -9,7 +9,7 @@ A source may be set `enabled: true` in `backend/config/sources.yaml` only after 
 | Reddit r/forhire, r/hiring, r/jobbit, r/freelance_forhire | Official Data API, OAuth client-credentials (free script app) | Yes | Client id/secret | Free tier is 100 queries/min per client; we use ~4 per run with a 1 s delay | Many small projects; noisy; `[For Hire]` posts dropped | Enabled (needs keys) | ☐ ___ / ___ |
 | GitHub issues (paid help / bounties) | REST `GET /search/issues` | Yes | Optional token | 10 search req/min unauthenticated, 30 with token | Low volume, precise (bounty labels) | Enabled | ☐ ___ / ___ |
 | Agent-Reach `web search` (Exa index): companies / RFPs | `agent-reach web search` (source `ar_web_dev_partner`) | Exa's hosted endpoint, used by Agent-Reach | None by default | ≤ 5 queries × 15 results per run; on `RATE_LIMITED` the query is skipped | Company "looking for agency" pages, RFP pages; often undated | **Enabled (main collector)** | ☐ ___ / ___ |
-| Reddit public `[Hiring]` posts via Agent-Reach `web search` + `web read` | Exa index finds posts; Jina Reader fetches the public post page (source `ar_reddit_hiring`) | Not Reddit's own API: public pages through third-party search/reader services, **no login, no session** | None | ≤ 6 queries + ≤ 40 page reads per 3-hour run | Many small projects; `[For Hire]` filtered out; undated posts rejected | **Enabled. Supervisor to confirm** this route is acceptable; the official-API collector (`reddit_hiring`) is the fallback | ☐ ___ / ___ |
+| Reddit public `[Hiring]` posts via Agent-Reach `web search` + `web read` | Exa index finds posts; Jina Reader fetches the public post page (source `ar_reddit_hiring`) | Not Reddit's own API: public pages through third-party search/reader services, **no login, no session** | None | ≤ 6 queries + ≤ 40 page reads per 3-hour run | Many small projects; `[For Hire]` filtered out; undated posts rejected | **Disabled (Dec 2026)**: Reddit blocks the reader, so these results only carry the search index's date, which is not accepted as a publication date. Use the official-API collector (`reddit_hiring`) | ☐ ___ / ___ |
 | Agent-Reach `web read` (Jina Reader) | `agent-reach web read <url>` | Jina Reader public endpoint | None | ≤ 3 pages per lead; robots.txt checked | Enrichment only (published contact pages) | Used by enrichment agent | ☐ ___ / ___ |
 | Agent-Reach `github search/read` | `agent-reach github …` | GitHub API through gh CLI / REST | Optional | As GitHub | Same data as the native GitHub collector | Allowed, not configured | ☐ ___ / ___ |
 | Public tender / RFP portals (RSS) | `rss` collector | Feed published for subscribers | None | 1 fetch per run | Formal projects; check eligibility (often local-firm only) | Template only (`example_rfp_feed`) | ☐ ___ / ___ |
@@ -41,3 +41,17 @@ Based on the project README ("Supported Platforms" and "Security" sections) and 
 * Install Agent-Reach **from GitHub**, not PyPI (the README warns that the PyPI package of the same name is a different project).
 * Do **not** run `agent-reach add reddit|linkedin|twitter…` or `agent-reach login …` on the pilot machine.
 * Keep the Exa/Jina free usage within their limits. On `RATE_LIMITED`, the run records the error and continues.
+
+
+## Content distribution platforms (added Dec 2026)
+
+| Platform | Integration | Official? | Automated? | Notes |
+|---|---|---|---|---|
+| X (Twitter) | X API v2 `POST /2/tweets`, `POST /2/media/upload` | Yes | Yes (when enabled, `PUBLISH_DRY_RUN=false`) | User-context token required; access tier/credits set by X |
+| Facebook Page | Graph API `/{page-id}/feed`, `/{page-id}/photos` | Yes | Yes | Page token with `pages_manage_posts`, `pages_read_engagement`; App Review for non-admin use |
+| Google | Indexing API (JobPosting / BroadcastEvent pages only); Search Console API (sitemaps, URL Inspection) | Yes | Partly | Ordinary pages: the indexing request itself is manual (Search Console has no API for it) |
+| Upwork | none used | n/a | **No, manual** | API needs approved key for a stated use; no profile/catalog publishing API; unapproved automation risks bans |
+| Fiverr | none used | n/a | **No, manual** | No public API for gigs |
+| Freelancer.com | none used | n/a | **No, manual** | Official API exists (approved apps), but bid/message endpoints would be automated outreach; out of scope |
+
+No platform is scraped, no browser session is automated, and no message or bid is sent automatically.

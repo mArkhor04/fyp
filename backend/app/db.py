@@ -7,6 +7,8 @@ raw_items      every item a collector returned, kept for audit (TTL 30 days)
 runs           one document per collection / scoring run
 suppression    opted-out or deletion-requested contacts (never contacted again)
 labels_audit   history of manual verification decisions
+content        content items to distribute (title, body, url, per-platform copy)
+publications   every publish attempt / manual task, per platform
 """
 
 from __future__ import annotations
@@ -46,3 +48,6 @@ def ensure_indexes(db: Database) -> None:
     db.raw_items.create_index([("fetched_at", ASCENDING)], expireAfterSeconds=30 * 24 * 3600, name="ttl_raw")
     db.suppression.create_index([("key", ASCENDING)], unique=True, name="uniq_key")
     db.runs.create_index([("started_at", DESCENDING)], name="started_at")
+    db.content.create_index([("created_at", DESCENDING)], name="created_at")
+    db.publications.create_index([("content_id", ASCENDING), ("platform", ASCENDING)], name="content_platform")
+    db.publications.create_index([("attempted_at", DESCENDING)], name="attempted_at")

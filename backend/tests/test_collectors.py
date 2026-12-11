@@ -39,6 +39,7 @@ def test_hn_collects_top_level_and_filters_freelancer_thread(settings):
         ]}))
     items = list(HNAlgoliaCollector("hn", {}, settings).collect())
     assert [i.source_id for i in items] == ["101", "201"]
+    assert all(i.date_source == "platform_created" and i.posted_at.tzinfo for i in items)
     assert items[0].title == "Acme | Flutter dev | REMOTE" and "Build our app" in items[0].text
 
 
@@ -123,8 +124,9 @@ def test_agent_reach_collector_config_cannot_enable_linkedin(settings):
 
 def test_registry_builds_enabled_sources(settings):
     names = [c.name for c in build_collectors(settings)]
-    assert {"ar_reddit_hiring", "ar_web_dev_partner", "hn_whoishiring", "github_paid_issues"} <= set(names)
-    assert "reddit_hiring" not in names  # official-API alternative is off by default
+    assert {"ar_web_dev_partner", "hn_whoishiring", "github_paid_issues"} <= set(names)
+    assert "reddit_hiring" not in names     # official API: needs keys, off by default
+    assert "ar_reddit_hiring" not in names  # search-index dates only -> disabled
 
 
 def fake_cli(monkeypatch, responses):
@@ -162,6 +164,7 @@ def test_agent_reach_reddit_via_web_filters_and_reads_full_post(settings, monkey
     items = list(c.collect())
     assert [i.url for i in items] == [post]                       # for-hire + off-site dropped
     assert items[0].text.startswith("Full post") and items[0].posted_at.day == 5
+    assert items[0].date_source == "page_published"
     assert items[0].extra["collected_via"] == "agent-reach web search + web read"
     assert calls[0][0].endswith("agent-reach.exe") and ["web", "read", post] in [c[1:4] for c in calls]
 
@@ -212,6 +215,9 @@ def test_agent_reach_skips_page_read_for_old_results_and_adds_month(settings, mo
     c = AgentReachCollector("ar", {"queries": ["q"], "read_full": True, "add_current_month": True}, settings)
     items = list(c.collect())
     assert len(items) == 1 and not any(cl[2] == "read" for cl in calls)
+    # the search index's date is never used as the publication date
+    assert items[0].posted_at is None and items[0].date_source is None
+    assert items[0].extra["index_date"].startswith("2024-01-01")
 
 
 def test_agent_reach_block_page_never_replaces_or_becomes_a_lead(settings, monkeypatch):
@@ -226,3 +232,30 @@ def test_agent_reach_block_page_never_replaces_or_becomes_a_lead(settings, monke
     })
     items = list(AgentReachCollector("ar", {"queries": ["q"], "read_full": True}, settings).collect())
     assert [i.url for i in items] == [good] and items[0].text == "snippet about our RFP"
+
+
+def test_agent_reach_search_date_is_not_a_publication_date(settings, monkeypatch):
+    """Recently indexed result whose page has no date -> undated (rejected later)."""
+    url = "https://co.test/need-dev"
+    fake_cli(monkeypatch, {
+        ("web", "search", "q"): {"ok": True, "items": [
+            {"title": "Need a developer", "url": url, "text": "short", "published_at": "2026-12-10T00:00:00Z"}]},
+        ("web", "read", url): {"ok": True, "items": [{"url": url, "text": "We need a developer to build..."}]},
+    })
+    items = list(AgentReachCollector("ar", {"queries": ["q"], "read_full": True}, settings).collect())
+    assert items[0].posted_at is None and items[0].date_source is None
+
+
+def test_rss_uses_published_never_updated(settings):
+    import app.collectors.rss_feed as rss
+    feed = """<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">
+      <entry><id>a</id><title>RFP: website</title><summary>Build a website</summary>
+        <published>2026-12-08T10:00:00Z</published><updated>2026-12-10T10:00:00Z</updated></entry>
+      <entry><id>b</id><title>RFP: app</title><summary>Build an app</summary>
+        <updated>2026-12-10T10:00:00Z</updated></entry></feed>"""
+    with respx.mock:
+        respx.get("https://feed.test/rss").mock(return_value=httpx.Response(200, content=feed.encode()))
+        items = list(rss.RSSCollector("rss", {"url": "https://feed.test/rss"}, settings).collect())
+    a, b = items
+    assert a.posted_at.day == 8 and a.date_source == "feed_published"
+    assert b.posted_at is None and b.date_source is None

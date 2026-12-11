@@ -36,7 +36,10 @@ class RSSCollector(Collector):
             text = html_to_text(e.get("summary") or e.get("description") or "")
             if include and not any(p.search(f"{title}\n{text}") for p in include):
                 continue
-            ts = e.get("published_parsed") or e.get("updated_parsed")
+            # Publication time only. <updated> / <lastBuildDate> describe edits, not
+            # publication, so an entry with only an updated time stays undated and
+            # is rejected by the recency gate.
+            ts = e.get("published_parsed")
             posted = datetime.fromtimestamp(calendar.timegm(ts), tz=timezone.utc) if ts else None
             yield RawItem(
                 source=self.name,
@@ -46,5 +49,6 @@ class RSSCollector(Collector):
                 text=text,
                 author=e.get("author"),
                 posted_at=posted,
+                date_source="feed_published" if posted else None,
                 extra={"feed": url},
             )

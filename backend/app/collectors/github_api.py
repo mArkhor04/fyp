@@ -28,6 +28,8 @@ class GitHubIssuesCollector(Collector):
 
     def collect(self) -> Iterable[RawItem]:
         queries = self.options.get("queries", DEFAULT_QUERIES)
+        # Coarse server-side pre-filter (date granularity); the exact window is
+        # enforced afterwards by pipeline.recency for every item.
         since = (datetime.now(timezone.utc) - timedelta(days=self.settings.recency_days)).date().isoformat()
         per_page = int(self.options.get("per_page", 50))
         with self.http() as client:
@@ -53,7 +55,8 @@ class GitHubIssuesCollector(Collector):
                         title=it.get("title") or "",
                         text=it.get("body") or "",
                         author=(it.get("user") or {}).get("login"),
-                        posted_at=parse_iso(it.get("created_at")),
+                        posted_at=parse_iso(it.get("created_at")),   # never updated_at
+                        date_source="platform_created",
                         extra={"repo": it.get("repository_url", "").removeprefix(f"{API}/repos/"),
                                "labels": [lb.get("name") for lb in it.get("labels", [])],
                                "query": q},

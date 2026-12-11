@@ -18,10 +18,15 @@ from ..collectors import load_sources
 from ..collectors.agent_reach import ALLOWED_CHANNELS, BLOCKED_CHANNELS, AgentReachClient
 from ..config import Settings, get_settings
 from ..db import get_db
-from ..models import Label, LabelIn, LeadStatus, SuppressIn
+from ..content.generator import ContentGenerator
+from ..llm import GroqLLM, LLMError
+from ..models import (ContentIn, GenerateIn, Label, LabelIn, LeadStatus, ManualCompleteIn, PublishIn,
+                      SuppressIn)
 from ..pipeline import suppression
 from ..pipeline.ingest import run_collection
-from ..scoring.service import score_pending, status_after_score
+from ..pipeline.recency import cutoff_for
+from ..publishing.service import ALL_PLATFORMS, build_publishers, complete_manual, distribute
+from ..scoring.service import lead_recency, score_pending, status_after_score
 
 router = APIRouter(prefix="/api")
 _job_lock = threading.Lock()
@@ -80,11 +85,22 @@ def list_leads(
     sort: str = "score",
     page: int = Query(1, ge=1),
     page_size: int = Query(25, ge=1, le=200),
+    include_expired: bool = False,
+    decision: Optional[str] = Query(None, pattern="^(qualified|uncertain|rejected)$"),
     db=Depends(get_db),
+    s: Settings = Depends(get_settings),
 ):
     flt: dict[str, Any] = {}
     if status:
         flt["status"] = status
+    if not include_expired and status != LeadStatus.EXPIRED.value:
+        # final recency check at display time: the window is re-applied on every
+        # request, so a lead that aged out since scoring is never shown as fresh
+        flt["posted_at"] = {"$gte": cutoff_for(s.recency_days)}
+        if not status:
+            flt["status"] = {"$ne": LeadStatus.EXPIRED.value}
+    if decision:
+        flt["score.assessment.decision"] = decision
     if source:
         flt["source"] = source
     if labelled is not None:
@@ -102,10 +118,11 @@ def list_leads(
 
 
 @router.get("/leads/{lead_id}")
-def get_lead(lead_id: str, db=Depends(get_db)):
+def get_lead(lead_id: str, db=Depends(get_db), s: Settings = Depends(get_settings)):
     doc = db.leads.find_one({"_id": _oid(lead_id)}, {"extra.simhash": 0})
     if not doc:
         raise HTTPException(404, "lead not found")
+    doc["recency_now"] = lead_recency(doc, s).as_dict()
     return jsonable(doc)
 
 
@@ -191,10 +208,14 @@ def suppress(body: SuppressIn, db=Depends(get_db)):
 
 
 @router.get("/labels/export")
-def export_labels(fmt: str = Query("csv", pattern="^(csv|json)$"), db=Depends(get_db)):
-    """Verified labels for training/evaluating the scorer (proposal Stage 4 phase ii)."""
+def export_labels(fmt: str = Query("csv", pattern="^(csv|json)$"), include_expired: bool = False,
+                  db=Depends(get_db), s: Settings = Depends(get_settings)):
+    """Verified labels for training/evaluating the scorer (proposal Stage 4 phase ii).
+    Leads outside the recency window are left out unless include_expired=true."""
     rows = []
     for d in db.leads.find({"label": {"$ne": None}}):
+        if not include_expired and not lead_recency(d, s).valid:
+            continue
         rows.append({
             "id": str(d["_id"]), "source": d.get("source"), "title": d.get("title"), "text": d.get("text"),
             "keywords": ";".join(d.get("keywords") or []), "remote": d.get("remote"),
@@ -214,3 +235,138 @@ def export_labels(fmt: str = Query("csv", pattern="^(csv|json)$"), db=Depends(ge
     buf.seek(0)
     return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv",
                              headers={"Content-Disposition": "attachment; filename=labels.csv"})
+
+
+# ---- qualified-lead export (final recency validation) -------------------------
+
+LEAD_EXPORT_FIELDS = ["id", "decision", "relevance_score", "confidence", "lead_type", "intent",
+                      "technical_category", "project_description", "hiring_evidence", "reasoning",
+                      "publication_date", "source", "source_url", "title", "text", "emails", "scorer"]
+
+
+@router.get("/leads/export/all")
+def export_leads(fmt: str = Query("csv", pattern="^(csv|json)$"),
+                 decision: str = Query("qualified", pattern="^(qualified|uncertain|rejected|any)$"),
+                 db=Depends(get_db), s: Settings = Depends(get_settings)):
+    """Leads with their classification. Every row passes the recency gate again
+    at export time; anything that aged out is dropped."""
+    flt: dict[str, Any] = {"score": {"$ne": None}}
+    if decision != "any":
+        flt["score.assessment.decision"] = decision
+    rows = []
+    for d in db.leads.find(flt).sort("posted_at", -1):
+        rec = lead_recency(d, s)
+        if not rec.valid:
+            continue
+        a = (d.get("score") or {}).get("assessment") or {}
+        rows.append({
+            "id": str(d["_id"]), "decision": a.get("decision"), "relevance_score": a.get("relevance_score"),
+            "confidence": a.get("confidence"), "lead_type": a.get("lead_type"), "intent": a.get("intent"),
+            "technical_category": a.get("technical_category"), "project_description": a.get("project_description"),
+            "hiring_evidence": a.get("hiring_evidence"), "reasoning": a.get("reasoning"),
+            "publication_date": rec.published_at.isoformat() if rec.published_at else None,
+            "source": d.get("source"), "source_url": d.get("url") or d.get("canonical_url"),
+            "title": d.get("title"), "text": d.get("text"),
+            "emails": ";".join((d.get("contact") or {}).get("emails") or []), "scorer": a.get("scorer"),
+        })
+    if fmt == "json":
+        return rows
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=LEAD_EXPORT_FIELDS)
+    w.writeheader()
+    w.writerows(rows)
+    return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv",
+                             headers={"Content-Disposition": "attachment; filename=leads.csv"})
+
+
+# ---- LLM ------------------------------------------------------------------------
+
+@router.get("/llm/status")
+def llm_status(s: Settings = Depends(get_settings)):
+    llm = GroqLLM(s)
+    return {"provider": "groq", "configured": llm.configured(), "model": s.groq_model,
+            "scoring_model": llm.model_for("scoring"), "content_model": llm.model_for("content"),
+            "scoring_backend": s.scoring_backend}
+
+
+# ---- content distribution -----------------------------------------------------------
+
+def _content(db, content_id: str) -> dict:
+    doc = db.content.find_one({"_id": _oid(content_id)})
+    if not doc:
+        raise HTTPException(404, "content not found")
+    return doc
+
+
+@router.get("/publishing/platforms")
+def publishing_platforms(s: Settings = Depends(get_settings)):
+    return {"dry_run": s.publish_dry_run,
+            "platforms": [p.status() for p in build_publishers(s).values()]}
+
+
+@router.post("/content")
+def create_content(body: ContentIn, db=Depends(get_db)):
+    now = datetime.now(timezone.utc)
+    doc = {**body.model_dump(), "created_at": now, "updated_at": now}
+    doc["_id"] = db.content.insert_one(doc).inserted_id
+    return jsonable(doc)
+
+
+@router.get("/content")
+def list_content(limit: int = Query(50, le=200), db=Depends(get_db)):
+    return jsonable(list(db.content.find().sort("created_at", -1).limit(limit)))
+
+
+@router.get("/content/{content_id}")
+def get_content(content_id: str, db=Depends(get_db)):
+    doc = _content(db, content_id)
+    doc["publications"] = list(db.publications.find({"content_id": doc["_id"]}).sort("attempted_at", -1))
+    return jsonable(doc)
+
+
+@router.post("/content/{content_id}/generate")
+def generate_content(content_id: str, body: GenerateIn, db=Depends(get_db), s: Settings = Depends(get_settings)):
+    doc = _content(db, content_id)
+    try:
+        variants = ContentGenerator(s).generate(doc["title"], doc.get("body") or "", body.platforms, doc.get("url"))
+    except LLMError as exc:
+        raise HTTPException(503 if getattr(exc, "transient", False) else 502, f"content generation failed: {exc}")
+    merged = {**(doc.get("variants") or {}), **variants}
+    db.content.update_one({"_id": doc["_id"]}, {"$set": {"variants": merged,
+                                                        "updated_at": datetime.now(timezone.utc)}})
+    return {"ok": True, "variants": variants}
+
+
+@router.put("/content/{content_id}/variants/{platform}")
+def edit_variant(content_id: str, platform: str, body: dict, db=Depends(get_db)):
+    if platform not in ALL_PLATFORMS:
+        raise HTTPException(400, f"unknown platform {platform}")
+    doc = _content(db, content_id)
+    db.content.update_one({"_id": doc["_id"]}, {"$set": {f"variants.{platform}": body,
+                                                        "updated_at": datetime.now(timezone.utc)}})
+    return {"ok": True}
+
+
+@router.post("/content/{content_id}/publish")
+def publish_content(content_id: str, body: PublishIn, db=Depends(get_db), s: Settings = Depends(get_settings)):
+    doc = _content(db, content_id)
+    results = distribute(db, s, doc["_id"], body.platforms, force=body.force, dry_run=body.dry_run)
+    return jsonable({"results": results})
+
+
+@router.get("/publications")
+def list_publications(status: Optional[str] = None, platform: Optional[str] = None,
+                      limit: int = Query(50, le=200), db=Depends(get_db)):
+    flt: dict[str, Any] = {}
+    if status:
+        flt["status"] = status
+    if platform:
+        flt["platform"] = platform
+    return jsonable(list(db.publications.find(flt).sort("attempted_at", -1).limit(limit)))
+
+
+@router.post("/publications/{publication_id}/complete")
+def complete_publication(publication_id: str, body: ManualCompleteIn, db=Depends(get_db)):
+    if not complete_manual(db, _oid(publication_id), body.external_url, body.note):
+        raise HTTPException(409, "publication not found or not a pending manual task")
+    return {"ok": True}

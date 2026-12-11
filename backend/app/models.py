@@ -15,11 +15,13 @@ def utcnow() -> datetime:
 
 class LeadStatus(str, Enum):
     NEW = "new"                # collected, not yet scored
-    SCORED = "scored"          # has an AI score
-    QUALIFIED = "qualified"    # score >= threshold or manually verified relevant
+    SCORED = "scored"          # scored, decision "rejected" (not a potential client)
+    UNCERTAIN = "uncertain"    # scored, intent ambiguous: needs a human decision
+    QUALIFIED = "qualified"    # decision "qualified" or manually verified relevant
     REJECTED = "rejected"      # manually verified irrelevant
     SUPPRESSED = "suppressed"  # contact opted out / asked for deletion
     CONTACTED = "contacted"    # (Task 5) outreach email sent
+    EXPIRED = "expired"        # publication date fell outside the recency window
 
 
 class RawItem(BaseModel):
@@ -31,7 +33,10 @@ class RawItem(BaseModel):
     title: Optional[str] = None
     text: str = ""
     author: Optional[str] = None
-    posted_at: Optional[datetime] = None
+    posted_at: Optional[datetime] = None   # ORIGINAL publication time (UTC), see pipeline.recency
+    # where posted_at came from: platform_created | feed_published | page_published
+    # (trusted) or search_index | updated | retrieved (never accepted)
+    date_source: Optional[str] = None
     extra: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -42,10 +47,12 @@ class Contact(BaseModel):
 
 
 class Score(BaseModel):
-    value: float                         # 0..1 relevance
-    backend: str                         # "llm:<model>" | "heuristic" | "classifier:<ver>"
+    value: float                         # 0..1 relevance (= assessment.relevance_score / 100)
+    backend: str                         # "llm:groq:<model>" | "heuristic" | "classifier:<ver>"
     rationale: str = ""
-    features: dict[str, Any] = Field(default_factory=dict)
+    features: dict[str, Any] = Field(default_factory=dict)   # weighted criterion points
+    # Full structured classification (app.scoring.assessment.LeadAssessment)
+    assessment: dict[str, Any] = Field(default_factory=dict)
     scored_at: datetime = Field(default_factory=utcnow)
 
 
@@ -59,6 +66,7 @@ class Label(BaseModel):
 class Lead(BaseModel):
     fingerprint: str
     canonical_url: Optional[str] = None
+    url: Optional[str] = None            # original source URL as collected
     source: str
     source_id: str
     title: str
@@ -66,6 +74,7 @@ class Lead(BaseModel):
     author: Optional[str] = None
     company: Optional[str] = None
     posted_at: Optional[datetime] = None
+    date_source: Optional[str] = None
     collected_at: datetime = Field(default_factory=utcnow)
     last_seen_at: datetime = Field(default_factory=utcnow)
     seen_count: int = 1
@@ -90,3 +99,29 @@ class LabelIn(BaseModel):
 class SuppressIn(BaseModel):
     value: str                           # email address or domain
     reason: str = "opt-out"
+
+
+# ---- content distribution payloads ------------------------------------------
+
+class ContentIn(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    body: str = Field("", max_length=20000)           # brief / default text
+    url: Optional[str] = None                          # page being promoted
+    media_urls: list[str] = Field(default_factory=list, max_length=4)
+    schema_type: Optional[str] = None                  # "JobPosting" / "BroadcastEvent" enable the Indexing API
+    variants: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+
+class GenerateIn(BaseModel):
+    platforms: list[str] = Field(default_factory=lambda: ["x", "facebook"])
+
+
+class PublishIn(BaseModel):
+    platforms: list[str]
+    force: bool = False
+    dry_run: Optional[bool] = None                     # None = PUBLISH_DRY_RUN setting
+
+
+class ManualCompleteIn(BaseModel):
+    external_url: str
+    note: str = ""

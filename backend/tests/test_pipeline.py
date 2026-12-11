@@ -14,7 +14,8 @@ BODY = ("We need a contractor to build a Flutter mobile app and a Node.js API fo
 
 def raw(sid, text=BODY, title="Clinic | Flutter contractor | Remote", days=1, source="hn", author="alice"):
     return RawItem(source=source, source_id=sid, url=f"https://x.test/{sid}?utm_source=hn", title=title,
-                   text=text, author=author, posted_at=NOW - timedelta(days=days) if days is not None else None)
+                   text=text, author=author, posted_at=NOW - timedelta(days=days) if days is not None else None,
+                   date_source="platform_created")
 
 
 # --- normalisation & contacts ----------------------------------------------------
@@ -55,9 +56,9 @@ def test_fingerprint_ignores_case_and_urls():
 
 # --- ingest --------------------------------------------------------------------------
 
-def run(db, settings, items, allow_undated=False):
+def run(db, settings, items):
     st = SourceStats()
-    process_items(db, settings, items, st, NearDupIndex(), allow_undated=allow_undated)
+    process_items(db, settings, items, st, NearDupIndex())
     return st
 
 
@@ -97,9 +98,21 @@ def test_purge_on_deletion_request(db, settings):
     assert suppression.purge_lead_data(db, "jobs@clinic.test") == 1
 
 
-def test_undated_allowed_for_agent_reach(db, settings):
-    st = run(db, settings, [raw("5", days=None)], allow_undated=True)
-    assert st.inserted == 1 and db.leads.find_one()["extra"]["undated"] is True
+def test_undated_is_always_rejected_even_for_agent_reach(db, settings):
+    item = raw("5", days=None, source="ar_web_dev_partner")
+    st = run(db, settings, [item])
+    assert st.inserted == 0 and st.undated == 1
+    assert db.raw_items.find_one()["rejected_reason"] == "missing_publication_date"
+
+
+def test_same_url_from_two_sources_is_one_lead(db, settings):
+    a = raw("1", source="reddit_hiring")
+    b = raw("t3_1", source="ar_reddit_hiring", text="Different snippet text from the search engine index, "
+                                                     "long enough to pass the length filter easily.")
+    b.url = "https://www.x.test/1/"  # same post, different URL spelling
+    st = run(db, settings, [a, b])
+    assert st.inserted == 1 and st.dup_url == 1
+    assert db.leads.find_one()["seen_count"] == 2
 
 
 def test_templated_github_issues_are_not_merged(db, settings):
