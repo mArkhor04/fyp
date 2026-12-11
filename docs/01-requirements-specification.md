@@ -51,7 +51,7 @@ Items 1–4, 6 (extraction) and 7 are **core scope**. The voice agent and calend
 
 ### 2.2 Operating environment
 * One team laptop runs the pilot server (≥ 16 GB RAM; GPU with ≥ 6 GB VRAM preferred). The system also runs CPU-only, with higher latency.
-* Python 3.10+, FastAPI, MongoDB Community, Ollama, React (browser).
+* Python 3.10+, FastAPI, MongoDB Community, Groq API (hosted LLM), React (browser).
 * Pilot access through Cloudflare Tunnel (free).
 
 ### 2.3 Constraints
@@ -80,7 +80,7 @@ Status: ✅ implemented (Nov 2026) · 🟡 partial · ⏳ planned (per Gantt).
 | FR-LC-3 | Collectors shall use only documented APIs or permitted feeds: HN Algolia, Reddit OAuth API, GitHub REST, RSS, and Agent-Reach `web`/`github` | M | ✅ |
 | FR-LC-4 | Login-based or ToS-prohibited channels (e.g. LinkedIn) shall be refused in code, whatever the config says | M | ✅ |
 | FR-LC-5 | Each item shall be normalised: canonical URL, clean text, keywords, remote flag, company guess, published contact channels | M | ✅ |
-| FR-LC-6 | Items older than N days (default 30) or without a date shall be rejected (undated items are allowed only for sources configured to accept them) | M | ✅ |
+| FR-LC-6 | Items whose ORIGINAL publication date (UTC) is older than `RECENCY_DAYS`, or that have no trustworthy publication date (missing, invalid, ambiguous, future, or only a search-index/updated/crawl date), shall be rejected for every source. The window is re-checked before scoring, display and export | M | ✅ |
 | FR-LC-7 | Duplicates shall be detected in three ways: same source item, exact text fingerprint, and near-duplicate (SimHash + fuzzy match). Re-sightings shall be merged into the existing lead | M | ✅ |
 | FR-LC-8 | Leads whose contact is on the suppression list shall not be stored | M | ✅ |
 | FR-LC-9 | Every run shall record per-source counts (fetched, inserted, duplicates, stale, undated, suppressed, errors) | M | ✅ |
@@ -91,7 +91,7 @@ Status: ✅ implemented (Nov 2026) · 🟡 partial · ⏳ planned (per Gantt).
 | ID | Requirement | Pri | Status |
 |---|---|---|---|
 | FR-SC-1 | Each new lead shall receive a relevance score in [0,1] and a rationale | M | ✅ |
-| FR-SC-2 | Phase (i) scoring shall use a locally hosted open-weight LLM (Ollama) with an explicit rubric and JSON output | M | ✅ |
+| FR-SC-2 | Phase (i) scoring shall use an LLM via the Groq API (model set in `.env`) with a weighted 5-criterion rubric and validated JSON output; job seekers, non-technical and non-hiring posts score 0; ambiguous posts are `uncertain` | M | ✅ |
 | FR-SC-3 | When the LLM is unavailable the system shall fall back to a transparent heuristic scorer. The heuristic score shall always be stored as a baseline | M | ✅ |
 | FR-SC-4 | Reviewers shall label leads relevant or irrelevant in the dashboard. A label overrides the model's status | M | ✅ |
 | FR-SC-5 | Every label change shall be stored in an audit collection with reviewer and timestamp | M | ✅ |

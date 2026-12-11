@@ -35,7 +35,7 @@ async def lifespan(app: FastAPI):
         sched.shutdown(wait=False)
 
 
-app = FastAPI(title="Lead Discovery & Scoring API", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="Lead Discovery & Scoring API", version="0.4.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in get_settings().cors_origins.split(",") if o.strip()],

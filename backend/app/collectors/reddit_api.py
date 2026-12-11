@@ -76,6 +76,7 @@ class RedditAPICollector(Collector):
                 title=title,
                 text=d.get("selftext") or "",
                 author=d.get("author"),
-                posted_at=from_unix(d.get("created_utc")),
+                posted_at=from_unix(d.get("created_utc")),   # creation, not d["edited"]
+                date_source="platform_created",
                 extra={"subreddit": sub, "flair": flair},
             )

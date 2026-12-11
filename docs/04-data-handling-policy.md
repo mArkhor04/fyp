@@ -59,3 +59,12 @@ If personal data is exposed: stop the server, rotate credentials, record what wa
 
 ## 9. Review
 This policy is reviewed at each Gantt milestone and before the pilot starts. Changes are versioned in git.
+
+
+## External processors (added Dec 2026)
+
+Moving the LLM from local Ollama to the **Groq API** means lead text is now sent to a third party.
+* **What is sent:** the post's title and text (max 6,000 characters) and its source name, for classification; for content generation, only our own marketing brief. Nothing else from the database is sent.
+* **What is not sent:** suppression-list entries, labels, reviewer names, enrichment results.
+* **Before the pilot:** the team must read Groq's current terms, privacy policy and data-retention settings, record them here, and get the supervisor's sign-off. If that is not acceptable, set `SCORING_BACKEND=heuristic` and no lead text leaves the machine.
+* Publishing integrations (X, Facebook, Google) send only our own content, never lead data.

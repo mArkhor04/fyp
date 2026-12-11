@@ -15,21 +15,26 @@ This repository holds all work scheduled in the Gantt chart **up to November 202
 
 Progress report: `docs/06-progress-report-nov-2026.md`.
 
+**Dec 2026 update** (Groq LLM, intent-based lead scoring, strict recency, content distribution to X / Facebook / Google / freelance platforms): see `docs/07-groq-scoring-recency-publishing.md` for the problems fixed, configuration and test results.
+
 ## Layout
 ```
 backend/
   app/
     collectors/   hn_algolia, reddit_api, github_api, rss_feed, agent_reach (+ compliance gate)
-    pipeline/     normalize, contacts, dedup (SimHash + fuzzy), suppression, ingest
-    scoring/      llm (Ollama rubric), heuristic baseline, service
+    pipeline/     normalize, contacts, dedup (SimHash + fuzzy + URL), recency (UTC gate), suppression, ingest
+    llm/          Groq API client (official SDK, typed errors, JSON mode)
+    scoring/      llm (Groq classifier), assessment (weighted rubric + hard rules), heuristic, service
+    content/      Groq copy generation with per-platform limits
+    publishing/   x_twitter, facebook, google_indexing, freelance (manual), service
     enrichment/   contact-enrichment agent (Agent-Reach web read, robots.txt)
     api/routes.py REST API · scheduler.py · demo.py · main.py
   config/sources.yaml   which sources run
-  scripts/        run_once, audit_leads, eval_scoring
-  tests/          34 offline tests (pytest + mongomock + respx)
+  scripts/        run_once, audit_leads, eval_scoring, classify_text, facebook_token
+  tests/          153 offline tests (pytest + mongomock + respx)
 frontend/         React (Vite) review dashboard
 docs/             SRS, literature review, design, data policy, compliance register, progress report
-docker-compose.yml  MongoDB + Ollama
+docker-compose.yml  MongoDB (the LLM is the hosted Groq API)
 ```
 
 ## Quick start
@@ -42,13 +47,12 @@ USE_MONGOMOCK=true DEMO_SEED=true SCHEDULER_ENABLED=false uvicorn app.main:app -
 # second terminal
 cd frontend && npm install && npm run dev      # http://localhost:5173
 ```
-This loads 16 fictional posts: 12 are stored, and the 4 filtered out are a cross-post, an edited repost, a stale post and an undated post. All 12 are scored with the heuristic. Windows PowerShell: `$env:USE_MONGOMOCK="true"; $env:DEMO_SEED="true"; $env:SCHEDULER_ENABLED="false"; uvicorn app.main:app --port 8000`
+This loads 16 fictional posts: 12 are stored, and the 4 filtered out are a cross-post, an edited repost, a stale post and an undated post. All 12 are scored with the heuristic fallback (no Groq key needed): 9 are qualified, and 3 are rejected with score 0 (one `[For Hire]` job seeker and two full-time employee job ads). Windows PowerShell: `$env:USE_MONGOMOCK="true"; $env:DEMO_SEED="true"; $env:SCHEDULER_ENABLED="false"; uvicorn app.main:app --port 8000`
 
 ### 2. Real mode
 ```bash
-docker compose up -d                                  # MongoDB + Ollama on localhost
-docker compose exec ollama ollama pull qwen2.5:7b     # ~4.7 GB; or qwen2.5:3b on weak laptops
-cd backend && cp .env.example .env                    # add Reddit app id/secret, optional GitHub token
+docker compose up -d                                  # MongoDB on localhost
+cd backend && cp .env.example .env                    # add GROQ_API_KEY (+ GROQ_MODEL), Reddit app id/secret, optional GitHub token
 uvicorn app.main:app --port 8000                      # scheduler collects every 3 h, scores every 30 min
 python -m scripts.run_once                            # or: collect + score right now
 ```
@@ -67,7 +71,7 @@ This prints JSON. If it shows `"ok": true`, the tool works on your connection.
 How the backend uses it:
 | Where | Agent-Reach command | Purpose |
 |---|---|---|
-| `ar_reddit_hiring` source | `web search` + `web read` | Public `[Hiring]` posts on r/forhire, r/hiring, … (no Reddit login or API keys) |
+| `ar_reddit_hiring` source (**disabled**) | `web search` + `web read` | Reddit blocks the reader, so only search-index dates are available, and those are no longer accepted. Use `reddit_hiring` (official API) |
 | `ar_web_dev_partner` source | `web search` + `web read` | Companies, RFPs and nonprofits asking for a development partner |
 | Enrichment agent (runs after every scoring run) | `web read` | Reads a qualified lead's own /contact page for its published email |
 
@@ -84,5 +88,5 @@ Only the `web` and `github` channels pass the compliance gate (`app/collectors/a
 
 ## Tests
 ```bash
-cd backend && python -m pytest -q      # 34 passed
+cd backend && python -m pytest -q      # 153 passed
 ```

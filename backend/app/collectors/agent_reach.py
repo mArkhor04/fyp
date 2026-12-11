@@ -46,7 +46,8 @@ from typing import Any, Iterable, Optional
 from urllib.parse import urlsplit
 
 from ..models import RawItem
-from .base import Collector, CollectorError, parse_iso
+from ..pipeline.recency import cutoff_for, parse_publication_date
+from .base import Collector, CollectorError
 
 # channel -> actions we allow, with the reason recorded for the compliance doc
 ALLOWED_CHANNELS: dict[str, dict[str, Any]] = {
@@ -194,9 +195,10 @@ class AgentReachCollector(Collector):
     title_include        regex; keep only results whose title matches (e.g. "\\[hiring\\]")
     title_exclude        regex; drop results whose title matches (e.g. "\\[for hire\\]")
     read_full            true -> `agent-reach web read` each kept result to get the full
-                         text and publish date (recommended; snippets are short)
+                         text and the page's own publication date. REQUIRED for web
+                         results to become leads: search-index dates are never
+                         accepted as publication dates (see pipeline.recency).
     max_reads            cap on web-read calls per run (default 30)
-    allow_undated        keep results that still have no date after reading (default true)
     add_current_month    append the current month and year to every query, e.g.
                          "... November 2026" (biases the search towards fresh posts)
     """
@@ -221,7 +223,7 @@ class AgentReachCollector(Collector):
         seen: set[str] = set()
         errors: list[str] = []
         now = datetime.now(timezone.utc)
-        cutoff = now - timedelta(days=self.settings.recency_days)
+        cutoff = cutoff_for(self.settings.recency_days, now)
         suffix = now.strftime(" %B %Y") if o.get("add_current_month") else ""
 
         for q in [f"{q}{suffix}" for q in o.get("queries", [])]:
@@ -232,6 +234,7 @@ class AgentReachCollector(Collector):
             except CollectorError as e:  # one failing query must not stop the others
                 errors.append(str(e))
                 continue
+            fetched_at = datetime.now(timezone.utc)
             for it in results:
                 url = it.get("url")
                 if not url or url in seen:
@@ -247,11 +250,18 @@ class AgentReachCollector(Collector):
                     continue
                 seen.add(url)
                 text = it.get("text") or ""
-                published = it.get("published_at")
                 via = f"agent-reach {channel} {action}"
-                known = parse_iso(published)
-                too_old = known is not None and known < cutoff  # don't spend a page read on it
-                if read_full and reads_left > 0 and not too_old and (len(text) < 400 or not published):
+                # The search result's date comes from the search engine's index
+                # (Exa). It may be an index/crawl date, so it is NEVER accepted as
+                # the publication date. It is only used to skip page reads for
+                # results the index already says are old (a page is never newer
+                # than its first indexing).
+                index_date = parse_publication_date(it.get("published_at"), fetched_at)
+                published, date_source = None, None
+                if channel == "github":
+                    published, date_source = index_date, "platform_created" if index_date else None
+                too_old = index_date is not None and index_date < cutoff
+                if read_full and reads_left > 0 and not too_old and date_source is None:
                     reads_left -= 1
                     try:
                         page = client.call("web", "read", url)
@@ -259,8 +269,11 @@ class AgentReachCollector(Collector):
                         if is_block_page(page_text):
                             errors.append(f"{_host(url)} blocked the page reader")
                         elif page_text:
-                            text = page_text
-                            published = published or page[0].get("published_at")
+                            if len(page_text) > len(text):
+                                text = page_text
+                            page_date = parse_publication_date(page[0].get("published_at"), datetime.now(timezone.utc))
+                            if page_date is not None:  # read from the page's own metadata
+                                published, date_source = page_date, "page_published"
                             via += " + web read"
                     except CollectorError as e:
                         errors.append(str(e))
@@ -273,9 +286,11 @@ class AgentReachCollector(Collector):
                     title=title or url,
                     text=text[:20000],
                     author=it.get("author"),
-                    posted_at=parse_iso(published),
+                    posted_at=published,
+                    date_source=date_source,
                     extra={"agent_reach_channel": channel, "collected_via": via,
-                           "query": q, "site": _host(url)},
+                           "query": q, "site": _host(url),
+                           "index_date": index_date.isoformat() if index_date else None},
                 )
         if errors and not seen:
             raise CollectorError("; ".join(dict.fromkeys(errors))[:500])

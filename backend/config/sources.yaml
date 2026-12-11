@@ -1,6 +1,11 @@
 # Lead sources. A source may only be enabled after it is listed in
 # docs/05-lead-source-compliance.md with its terms checked.
 #
+# RECENCY: every source goes through the same gate (app/pipeline/recency.py):
+# only the ORIGINAL publication date counts, compared in UTC against
+# RECENCY_DAYS. Items without a trusted publication date are rejected - there
+# is no per-source "allow_undated" option any more.
+#
 # kinds: agent_reach | hn_algolia | github_issues | reddit_api | rss
 #
 # Agent-Reach (https://github.com/Panniantong/Agent-Reach) is the main
@@ -16,23 +21,21 @@ sources:
   # ---------------- Agent-Reach -------------------------------------------
   - name: ar_reddit_hiring
     kind: agent_reach
-    enabled: true
+    # DISABLED: Reddit blocks the page reader without login, so these results
+    # only carry Exa's *search-index* date, which can be an indexing/crawl date.
+    # Such dates are no longer accepted as publication dates, so this source
+    # would store nothing. Use `reddit_hiring` (official API, real created_utc).
+    enabled: false
     options:
       channel: web
       action: search
       limit: 15
-      # Public reddit hiring posts via Agent-Reach web search (no reddit login,
-      # no reddit API keys). Uses Exa's snippet + date only: reddit blocks the
-      # page reader without login (tested), so read_full is off. Exa has no date
-      # filter, so most results are older than 30 days. For FRESH reddit posts
-      # use the official-API source `reddit_hiring` below (needs free API keys).
       url_contains: ["reddit.com/r/forhire", "reddit.com/r/hiring", "reddit.com/r/jobbit",
                      "reddit.com/r/freelance_forhire", "reddit.com/r/slavelabour"]
       title_include: "\\[\\s*hiring\\s*\\]|\\bhiring\\b"
       title_exclude: "\\[\\s*for\\s*hire\\s*\\]"
-      read_full: false
-      allow_undated: false
-      add_current_month: true   # "... November 2026" - Exa search has no date filter
+      read_full: true
+      add_current_month: true   # "... December 2026" - Exa search has no date filter
       queries:
         - "reddit r/forhire [Hiring] web developer"
         - "reddit r/forhire [Hiring] mobile app developer"
@@ -48,15 +51,17 @@ sources:
       channel: web
       action: search
       limit: 15
-      read_full: true
+      read_full: true         # required: only the page's own publication date is accepted
       max_reads: 30
-      allow_undated: true     # company / RFP pages often carry no date
       queries:
         - "small business looking for a developer to build a web app"
         - "request for proposal website development 2026"
         - "request for proposal mobile app development 2026"
         - "startup seeking software development agency to build MVP"
         - "nonprofit RFP website redesign 2026"
+        - "looking for a developer to build a dashboard for our business"
+        - "need someone to automate our business processes with python"
+        - "looking to hire a freelancer to build an AI chatbot for our company"
 
   # ---------------- Native (no Agent-Reach equivalent) --------------------
   - name: hn_whoishiring
@@ -82,7 +87,7 @@ sources:
   # REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET (gives newest posts directly).
   - name: reddit_hiring
     kind: reddit_api
-    enabled: false
+    enabled: false            # set true once REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET are in .env
     options:
       subreddits: [forhire, hiring, jobbit, freelance_forhire]
       limit: 100

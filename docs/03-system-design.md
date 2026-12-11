@@ -19,7 +19,7 @@ flowchart LR
     SCH[APScheduler]
     COL[Collectors]
     PIPE[Pipeline\nnormalise → recency → suppression\n→ exact dedup → near dedup]
-    SCO[Scoring service\nOllama rubric LLM → heuristic fallback\n→ supervised model (phase ii)]
+    SCO[Scoring service\nrecency gate → Groq classifier → rule validation\nheuristic fallback → supervised model (phase ii)]
     ENR[Enrichment agent\nAgent-Reach web read + robots.txt]
     OUT[Outreach module\nSMTP / IMAP / tracking]:::later
     CONV[Conversation agent\ntext → WebRTC voice]:::later
@@ -28,7 +28,7 @@ flowchart LR
   end
 
   DB[(MongoDB)]
-  OLL[Ollama\nQwen2.5 7B / Llama 3.x]
+  OLL[Groq API\nGROQ_MODEL from .env]
   UI[React dashboard]
 
   SCH --> COL --> PIPE --> DB
@@ -56,7 +56,7 @@ Dashed boxes are designed here and built in later Gantt tasks (5–7).
 | API | FastAPI | Async-capable, typed (Pydantic), automatic OpenAPI docs at `/docs` |
 | Storage | MongoDB Community + PyMongo | Lead documents are semi-structured and vary by source; TTL indexes for retention |
 | Scheduling | APScheduler (in-process) | No broker needed. Can move to Celery beat if work must be spread over several machines |
-| LLM | Ollama, `qwen2.5:7b` (scoring/summarising), `llama3.2:3b` (voice) | Free, local, JSON-mode output |
+| LLM | Groq API via the official `groq` SDK; model from `GROQ_MODEL` (default `openai/gpt-oss-120b`) | Hosted, fast, JSON mode; model swappable without code changes |
 | Agent web access | Agent-Reach CLI (subprocess) | Uniform JSON, backend fallback; wrapped by a policy gate |
 | Fuzzy matching | rapidfuzz | Fast C++ string similarity for near-duplicate confirmation |
 | Frontend | React + Vite | Proposal stack; fast dev server with an API proxy |
@@ -126,13 +126,13 @@ An abstract `Collector(name, options, settings)` defines `collect() -> Iterable[
 | `reddit_api` | OAuth client-credentials → `oauth.reddit.com/r/<sub>/new` | title `[Hiring]` or "hiring" flair; drop `[For Hire]`, removed and deleted posts |
 | `github_issues` | `/search/issues?q=… created:>=since` | issues only (PRs dropped) |
 | `rss` | any feed URL | optional include-regex on title+summary |
-| `agent_reach` | `agent-reach <channel> <action> <query> --limit N` | policy-gated; undated results allowed |
+| `agent_reach` | `agent-reach <channel> <action> <query> --limit N` | policy-gated; only page-published dates accepted (search-index dates never) |
 
 ### 4.2 Pipeline (`app/pipeline/ingest.py`)
 For each item, in order (the cheapest check first):
 
 1. **Same item seen before** → update `last_seen_at`; count `dup_same_item`.
-2. **Recency:** older than `RECENCY_DAYS` → `stale`. Missing date → `undated` (rejected unless `allow_undated`).
+2. **Recency** (`app/pipeline/recency.py`, same for every source): the original publication date, normalised to UTC, must be within `RECENCY_DAYS`. Older → `stale`; missing / invalid / ambiguous / untrusted provenance (`search_index`, `updated`, `retrieved`) → `undated`; future → `future_dated`. Imprecise dates (naive times, date-only, "3 days ago", "yesterday") take the *earliest* instant they could mean. There is no `allow_undated` option.
 3. **Minimum length** (40 chars) → `too_short`.
 4. **Extract contacts** → **suppression check** → `suppressed` (never stored).
 5. **Exact fingerprint** match → merge sighting → `dup_exact`.
@@ -167,7 +167,7 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
   participant J as score job
-  participant O as Ollama
+  participant O as Groq API
   participant H as Heuristic
   participant DB as MongoDB
   J->>O: GET /api/tags (model present?)
@@ -218,10 +218,10 @@ flowchart LR
   CF --> FE[Vite build served by FastAPI / nginx]
   CF --> BE[uvicorn :8000]
   BE --> M[(mongod :27017)]
-  BE --> O[ollama :11434]
+  BE --> O[api.groq.com]
   BE --> AR[agent-reach CLI]
 ```
-Everything runs on the pilot laptop. `docker-compose.yml` starts MongoDB and Ollama. Before the tunnel is opened (pilot), dashboard authentication (FR-DB-7) must be in place, and the `/api/*` admin routes must stay off the public tunnel hostname.
+Everything runs on the pilot laptop. `docker-compose.yml` starts MongoDB; the LLM is the hosted Groq API. Before the tunnel is opened (pilot), dashboard authentication (FR-DB-7) must be in place, and the `/api/*` admin routes must stay off the public tunnel hostname.
 
 ## 6. Security & privacy design
 * Secrets live only in `.env` (git-ignored). Agent-Reach keys are set with `agent-reach configure` in the user's own terminal, never in code.

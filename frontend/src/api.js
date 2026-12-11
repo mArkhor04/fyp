@@ -28,6 +28,19 @@ export const api = {
   sources: () => req("/api/sources"),
   suppress: (value, reason) => req("/api/suppression", { method: "POST", body: JSON.stringify({ value, reason }) }),
   exportUrl: `${BASE}/api/labels/export?fmt=csv`,
+  leadsExportUrl: `${BASE}/api/leads/export/all?fmt=csv`,
+  llmStatus: () => req("/api/llm/status"),
+  platforms: () => req("/api/publishing/platforms"),
+  contents: () => req("/api/content"),
+  content: (id) => req(`/api/content/${id}`),
+  createContent: (body) => req("/api/content", { method: "POST", body: JSON.stringify(body) }),
+  generate: (id, platforms) =>
+    req(`/api/content/${id}/generate`, { method: "POST", body: JSON.stringify({ platforms }) }),
+  publish: (id, platforms, force = false) =>
+    req(`/api/content/${id}/publish`, { method: "POST", body: JSON.stringify({ platforms, force }) }),
+  publications: (status) => req(`/api/publications${status ? `?status=${status}` : ""}`),
+  completePublication: (id, external_url) =>
+    req(`/api/publications/${id}/complete`, { method: "POST", body: JSON.stringify({ external_url }) }),
 };
 
 function clean(o) {
