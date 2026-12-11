@@ -1,0 +1,88 @@
+# Automated Client Discovery & Voice-Based Interaction System
+
+CT-499 Final Year Design Project · Dept. of CS & IT
+Team: Muhammad Ali · Laiba Patel · Azeema Alishah · Daniyal Khan
+Supervisor: Muhammad Hammad
+
+This repository holds all work scheduled in the Gantt chart **up to November 2026**:
+
+| Gantt task | Months | Deliverable in this repo | Status |
+|---|---|---|---|
+| 1 Requirements & Literature Review | Aug–Sep | `docs/01-requirements-specification.md`, `docs/02-literature-review.md`, `docs/04-data-handling-policy.md` | ✅ (interview findings to be filled by the team) |
+| 2 System Design | Sep–Oct | `docs/03-system-design.md`, `docs/05-lead-source-compliance.md` | ✅ |
+| 3 Lead collection & filter module | Oct–Nov | `backend/app/collectors`, `backend/app/pipeline`, scheduler, audit script | ✅ |
+| 4 AI lead scoring & manual verification | Nov–Jan | Phase (i) LLM rubric + heuristic scoring, label API, review dashboard, label export, evaluation script | 🟡 Nov part done; phase (ii) classifier in Dec–Jan |
+
+Progress report: `docs/06-progress-report-nov-2026.md`.
+
+## Layout
+```
+backend/
+  app/
+    collectors/   hn_algolia, reddit_api, github_api, rss_feed, agent_reach (+ compliance gate)
+    pipeline/     normalize, contacts, dedup (SimHash + fuzzy), suppression, ingest
+    scoring/      llm (Ollama rubric), heuristic baseline, service
+    enrichment/   contact-enrichment agent (Agent-Reach web read, robots.txt)
+    api/routes.py REST API · scheduler.py · demo.py · main.py
+  config/sources.yaml   which sources run
+  scripts/        run_once, audit_leads, eval_scoring
+  tests/          34 offline tests (pytest + mongomock + respx)
+frontend/         React (Vite) review dashboard
+docs/             SRS, literature review, design, data policy, compliance register, progress report
+docker-compose.yml  MongoDB + Ollama
+```
+
+## Quick start
+
+### 1. Demo mode (no MongoDB, no API keys, no LLM)
+```bash
+cd backend
+pip install -r requirements.txt
+USE_MONGOMOCK=true DEMO_SEED=true SCHEDULER_ENABLED=false uvicorn app.main:app --port 8000
+# second terminal
+cd frontend && npm install && npm run dev      # http://localhost:5173
+```
+This loads 16 fictional posts: 12 are stored, and the 4 filtered out are a cross-post, an edited repost, a stale post and an undated post. All 12 are scored with the heuristic. Windows PowerShell: `$env:USE_MONGOMOCK="true"; $env:DEMO_SEED="true"; $env:SCHEDULER_ENABLED="false"; uvicorn app.main:app --port 8000`
+
+### 2. Real mode
+```bash
+docker compose up -d                                  # MongoDB + Ollama on localhost
+docker compose exec ollama ollama pull qwen2.5:7b     # ~4.7 GB; or qwen2.5:3b on weak laptops
+cd backend && cp .env.example .env                    # add Reddit app id/secret, optional GitHub token
+uvicorn app.main:app --port 8000                      # scheduler collects every 3 h, scores every 30 min
+python -m scripts.run_once                            # or: collect + score right now
+```
+API docs: http://localhost:8000/docs
+
+### 3. Agent-Reach (main collection tool)
+The project uses the real **Agent-Reach** tool (github.com/Panniantong/Agent-Reach); it does not re-implement it.
+`pip install -r requirements.txt` installs Agent-Reach **v1.6.1 from its GitHub release** into the venv. The PyPI package with the same name is a different project, so don't `pip install agent-reach` on its own.
+
+Check it inside the activated venv:
+```powershell
+agent-reach web search "need web developer" --limit 2
+```
+This prints JSON. If it shows `"ok": true`, the tool works on your connection.
+
+How the backend uses it:
+| Where | Agent-Reach command | Purpose |
+|---|---|---|
+| `ar_reddit_hiring` source | `web search` + `web read` | Public `[Hiring]` posts on r/forhire, r/hiring, … (no Reddit login or API keys) |
+| `ar_web_dev_partner` source | `web search` + `web read` | Companies, RFPs and nonprofits asking for a development partner |
+| Enrichment agent (runs after every scoring run) | `web read` | Reads a qualified lead's own /contact page for its published email |
+
+Hacker News and GitHub *issues* stay native, because Agent-Reach has no HN channel and its `github search` only searches repositories. The dashboard marks Agent-Reach leads with a purple **Agent-Reach** badge, and **Sources & compliance** shows whether the tool was found.
+
+Only the `web` and `github` channels pass the compliance gate (`app/collectors/agent_reach.py`). The login-based channels (LinkedIn, Agent-Reach's browser-based reddit channel, X, Facebook, Instagram, …) are refused in code. See `docs/05-lead-source-compliance.md`.
+
+## Labelling workflow (for the team, Nov–Jan)
+1. Enter your name in the top bar → **Lead review** → filter "Needs label".
+2. Read the lead, then press **r** (relevant) or **i** (irrelevant). **j/k** move up and down.
+3. Aim for 300–500 labels by mid-December, with each member labelling an overlapping 50 so agreement can be measured.
+4. `Export labels` → `labels.csv`; `python -m scripts.eval_scoring` → precision/recall/F1/AUC for the LLM and heuristic scorers.
+5. Duplicate/stale audit for Objective 1: `python -m scripts.audit_leads --n 200` → fill in `audit_sample.csv` by hand.
+
+## Tests
+```bash
+cd backend && python -m pytest -q      # 34 passed
+```

@@ -1,0 +1,16 @@
+fastapi>=0.115
+uvicorn[standard]>=0.30
+pydantic>=2.7
+pydantic-settings>=2.3
+pymongo>=4.8
+apscheduler>=3.10,<4
+httpx>=0.27
+rapidfuzz>=3.9
+feedparser>=6.0
+pyyaml>=6.0
+# Agent-Reach - installed from its GitHub release, NOT from PyPI (different project there)
+agent-reach @ https://github.com/Panniantong/Agent-Reach/archive/refs/tags/v1.6.1.zip
+# dev / tests / demo mode
+mongomock>=4.1
+pytest>=8.0
+respx>=0.21

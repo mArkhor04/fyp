@@ -1,0 +1,98 @@
+# Lead sources. A source may only be enabled after it is listed in
+# docs/05-lead-source-compliance.md with its terms checked.
+#
+# kinds: agent_reach | hn_algolia | github_issues | reddit_api | rss
+#
+# Agent-Reach (https://github.com/Panniantong/Agent-Reach) is the main
+# collection tool. It is installed by `pip install -r requirements.txt` and
+# called as a subprocess. Only its `web` and `github` channels pass the
+# compliance gate in app/collectors/agent_reach.py.
+#
+# Native collectors remain only where Agent-Reach has no equivalent:
+#   - Hacker News (Agent-Reach has no HN channel)
+#   - GitHub *issues* (Agent-Reach `github search` searches repositories only)
+
+sources:
+  # ---------------- Agent-Reach -------------------------------------------
+  - name: ar_reddit_hiring
+    kind: agent_reach
+    enabled: true
+    options:
+      channel: web
+      action: search
+      limit: 15
+      # Public reddit hiring posts via Agent-Reach web search (no reddit login,
+      # no reddit API keys). Uses Exa's snippet + date only: reddit blocks the
+      # page reader without login (tested), so read_full is off. Exa has no date
+      # filter, so most results are older than 30 days. For FRESH reddit posts
+      # use the official-API source `reddit_hiring` below (needs free API keys).
+      url_contains: ["reddit.com/r/forhire", "reddit.com/r/hiring", "reddit.com/r/jobbit",
+                     "reddit.com/r/freelance_forhire", "reddit.com/r/slavelabour"]
+      title_include: "\\[\\s*hiring\\s*\\]|\\bhiring\\b"
+      title_exclude: "\\[\\s*for\\s*hire\\s*\\]"
+      read_full: false
+      allow_undated: false
+      add_current_month: true   # "... November 2026" - Exa search has no date filter
+      queries:
+        - "reddit r/forhire [Hiring] web developer"
+        - "reddit r/forhire [Hiring] mobile app developer"
+        - "reddit r/forhire [Hiring] full stack developer project"
+        - "reddit r/hiring [Hiring] website developer remote contract"
+        - "reddit r/forhire [Hiring] React developer"
+        - "reddit r/forhire [Hiring] AI chatbot developer"
+
+  - name: ar_web_dev_partner
+    kind: agent_reach
+    enabled: true
+    options:
+      channel: web
+      action: search
+      limit: 15
+      read_full: true
+      max_reads: 30
+      allow_undated: true     # company / RFP pages often carry no date
+      queries:
+        - "small business looking for a developer to build a web app"
+        - "request for proposal website development 2026"
+        - "request for proposal mobile app development 2026"
+        - "startup seeking software development agency to build MVP"
+        - "nonprofit RFP website redesign 2026"
+
+  # ---------------- Native (no Agent-Reach equivalent) --------------------
+  - name: hn_whoishiring
+    kind: hn_algolia
+    enabled: true
+    options:
+      threads: [who_is_hiring, freelancer]
+      months_back: 1          # latest thread of each kind
+
+  - name: github_paid_issues
+    kind: github_issues
+    enabled: true
+    options:
+      per_page: 50
+      near_dedup: false       # each issue is its own task; bounty bots reuse one template text
+      queries:
+        - '"looking for a developer" is:issue is:open'
+        - '"hire a developer" is:issue is:open'
+        - 'label:bounty is:issue is:open'
+
+  # ---------------- Optional alternatives ---------------------------------
+  # Official Reddit Data API. Alternative to ar_reddit_hiring if you obtain
+  # REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET (gives newest posts directly).
+  - name: reddit_hiring
+    kind: reddit_api
+    enabled: false
+    options:
+      subreddits: [forhire, hiring, jobbit, freelance_forhire]
+      limit: 100
+      delay_seconds: 1.0
+
+  # Example public tender / RFP feed. Verify the portal's terms first and
+  # record them in the compliance doc, then set enabled: true.
+  - name: example_rfp_feed
+    kind: rss
+    enabled: false
+    options:
+      url: "https://example.org/tenders/rss"
+      include: ["software", "web", "mobile app", "IT services", "website"]

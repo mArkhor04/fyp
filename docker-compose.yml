@@ -1,0 +1,24 @@
+# Local infrastructure for development and the pilot (all free/open source).
+#   docker compose up -d
+#   docker compose exec ollama ollama pull qwen2.5:7b
+services:
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    ports: ["127.0.0.1:27017:27017"]   # localhost only (data-handling policy §6)
+    volumes: [mongo-data:/data/db]
+
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    ports: ["127.0.0.1:11434:11434"]
+    volumes: [ollama-data:/root/.ollama]
+    # Uncomment on a machine with an NVIDIA GPU + nvidia-container-toolkit:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices: [{driver: nvidia, count: all, capabilities: [gpu]}]
+
+volumes:
+  mongo-data:
+  ollama-data:

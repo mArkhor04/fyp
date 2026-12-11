@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+backend/.env
+node_modules/
+frontend/dist/
+.pytest_cache/
+audit_sample.csv
+labels.csv
