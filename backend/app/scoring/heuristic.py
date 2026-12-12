@@ -211,3 +211,40 @@ def score(lead: dict, recency: RecencyResult | None = None, settings=None) -> Sc
                  min_confidence=getattr(settings, "min_confidence", 0.6),
                  accept_employment_jobs=getattr(settings, "accept_employment_jobs", False))
     return to_score(a, BACKEND)
+
+
+# ---- deterministic pre-filter (runs before Groq) -------------------------------------
+
+def prefilter_reason(lead: dict) -> Optional[str]:
+    """Why this post can be rejected WITHOUT asking Groq, or None to send it to Groq.
+
+    Only cases rule-based checks decide reliably:
+      * the author labelled the post as offering services ([For Hire], SEEKING WORK);
+      * decisive self-promotion ("available for hire", "hire me", "looking for a job")
+        and no hiring phrase anywhere in the post;
+      * neither any hiring language nor any technical topic.
+    Ambiguous posts always go to Groq."""
+    from .assessment import platform_seeker_label
+
+    label = platform_seeker_label(lead)
+    if label:
+        return f"job seeker ({label})"
+    title, body = lead.get("title") or "", lead.get("text") or ""
+    text = f"{title}\n{body}"
+    hire = _first(HIRE_PATTERNS, text)
+    tag = HIRING_TAG.search(title) or HIRING_TAG.search(body[:200])
+    hiring_thread = (lead.get("extra") or {}).get("thread_kind") in ("who_is_hiring", "freelancer")
+    if hire or tag or hiring_thread:
+        return None
+    decisive = _first(SEEKER_DECISIVE, text)
+    if decisive:
+        return f"job seeker (self-promotion: \"{decisive.group(0)[:60]}\", no hiring request)"
+    letters = [c for c in text if c.isalpha()]
+    if letters and sum(c.isascii() for c in letters) / len(letters) < 0.8:
+        return None  # the patterns are English-only: other languages are always judged by Groq
+    technical = any(rx.search(text) for _, rx in _CATS)
+    # Words like "need", "looking for", "want" + a builder noun are covered by HIRE_PATTERNS;
+    # also keep posts that ask for help/quotes in other phrasings when they are technical.
+    if not technical and not re.search(r"\b(?:need|looking|hire|hiring|quote|budget|pay|project)\b", text, re.I):
+        return "no hiring language and no technical topic"
+    return None

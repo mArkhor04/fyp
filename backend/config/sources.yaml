@@ -1,50 +1,27 @@
-# Lead sources. A source may only be enabled after it is listed in
-# docs/05-lead-source-compliance.md with its terms checked.
+# Lead sources = what the dashboard's source picker offers (GET /api/lead-sources).
+# `enabled: true` = selected by default and used by the scheduler; the user can
+# pick any source whose status is "ready" for a manual run.
+#
+# PRIMARY ENGINE: Agent-Reach (https://github.com/Panniantong/Agent-Reach, v1.6.1),
+# called as a subprocess. Channels and backends are restricted by the compliance
+# gate in app/collectors/agent_reach.py:
+#   web                        search + read (Exa + Jina, no login)
+#   v2ex                       public API
+#   reddit / twitter / facebook  search ONLY with `backend: public-web`
+#                              (search-index results, never a logged-in browser)
+# Native collectors remain where Agent-Reach has no equivalent with real
+# publication dates: Hacker News, GitHub issues, Reddit official API, RSS.
 #
 # RECENCY: every source goes through the same gate (app/pipeline/recency.py):
-# only the ORIGINAL publication date counts, compared in UTC against
-# RECENCY_DAYS. Items without a trusted publication date are rejected - there
-# is no per-source "allow_undated" option any more.
-#
-# kinds: agent_reach | hn_algolia | github_issues | reddit_api | rss
-#
-# Agent-Reach (https://github.com/Panniantong/Agent-Reach) is the main
-# collection tool. It is installed by `pip install -r requirements.txt` and
-# called as a subprocess. Only its `web` and `github` channels pass the
-# compliance gate in app/collectors/agent_reach.py.
-#
-# Native collectors remain only where Agent-Reach has no equivalent:
-#   - Hacker News (Agent-Reach has no HN channel)
-#   - GitHub *issues* (Agent-Reach `github search` searches repositories only)
+# only the ORIGINAL publication date counts, compared in UTC against the time
+# window chosen in the dashboard (default RECENCY_DAYS). Items without a trusted
+# publication date are rejected.
 
 sources:
   # ---------------- Agent-Reach -------------------------------------------
-  - name: ar_reddit_hiring
-    kind: agent_reach
-    # DISABLED: Reddit blocks the page reader without login, so these results
-    # only carry Exa's *search-index* date, which can be an indexing/crawl date.
-    # Such dates are no longer accepted as publication dates, so this source
-    # would store nothing. Use `reddit_hiring` (official API, real created_utc).
-    enabled: false
-    options:
-      channel: web
-      action: search
-      limit: 15
-      url_contains: ["reddit.com/r/forhire", "reddit.com/r/hiring", "reddit.com/r/jobbit",
-                     "reddit.com/r/freelance_forhire", "reddit.com/r/slavelabour"]
-      title_include: "\\[\\s*hiring\\s*\\]|\\bhiring\\b"
-      title_exclude: "\\[\\s*for\\s*hire\\s*\\]"
-      read_full: true
-      add_current_month: true   # "... December 2026" - Exa search has no date filter
-      queries:
-        - "reddit r/forhire [Hiring] web developer"
-        - "reddit r/forhire [Hiring] mobile app developer"
-        - "reddit r/forhire [Hiring] full stack developer project"
-        - "reddit r/hiring [Hiring] website developer remote contract"
-        - "reddit r/forhire [Hiring] React developer"
-        - "reddit r/forhire [Hiring] AI chatbot developer"
-
   - name: ar_web_dev_partner
+    label: "Web search (Agent-Reach: Exa + Jina)"
+    description: "Companies, RFPs and people asking for a developer/agency on the open web"
     kind: agent_reach
     enabled: true
     options:
@@ -63,8 +40,67 @@ sources:
         - "need someone to automate our business processes with python"
         - "looking to hire a freelancer to build an AI chatbot for our company"
 
+  - name: ar_v2ex_outsourcing
+    label: "V2EX outsourcing board (Agent-Reach)"
+    description: "V2EX 'outsourcing' node via the public V2EX API; posts are mostly Chinese"
+    kind: agent_reach
+    enabled: true
+    options:
+      channel: v2ex
+      action: node
+      nodes: [outsourcing]
+      limit: 20
+
+  - name: ar_twitter_public
+    label: "X / Twitter (Agent-Reach public search)"
+    description: "Search-index results for x.com, no login; creation time decoded from the post id"
+    kind: agent_reach
+    enabled: true
+    options:
+      channel: twitter
+      action: search
+      backend: public-web      # required by policy: no logged-in browser session
+      limit: 10
+      queries:
+        - "looking for a developer to build"
+        - "need someone to build an app for my business"
+        - "hiring a freelancer to build a website"
+        - "looking for an AI developer to automate"
+
+  - name: ar_reddit_public
+    label: "Reddit (Agent-Reach public search)"
+    description: "Search-index results for reddit.com/r/ without login. Only index dates are available, so the recency gate rejects these; use 'Reddit (official API)' for dated posts"
+    kind: agent_reach
+    enabled: false
+    options:
+      channel: reddit
+      action: search
+      backend: public-web
+      limit: 10
+      title_exclude: "\\[\\s*for\\s*hire\\s*\\]"
+      queries:
+        - "[Hiring] developer build website"
+        - "[Hiring] python developer automation"
+        - "[Hiring] mobile app developer"
+        - "[Hiring] dashboard power bi developer"
+
+  - name: ar_facebook_public
+    label: "Facebook (Agent-Reach public search)"
+    description: "Search-index results for facebook.com without login. Only index dates are available, so the recency gate rejects these"
+    kind: agent_reach
+    enabled: false
+    options:
+      channel: facebook
+      action: search
+      backend: public-web
+      limit: 10
+      queries:
+        - "looking for a developer to build a website for my business"
+        - "need someone to build an app"
+
   # ---------------- Native (no Agent-Reach equivalent) --------------------
   - name: hn_whoishiring
+    label: "Hacker News hiring threads"
     kind: hn_algolia
     enabled: true
     options:
@@ -72,6 +108,7 @@ sources:
       months_back: 1          # latest thread of each kind
 
   - name: github_paid_issues
+    label: "GitHub paid / bounty issues"
     kind: github_issues
     enabled: true
     options:
@@ -86,6 +123,8 @@ sources:
   # Official Reddit Data API. Alternative to ar_reddit_hiring if you obtain
   # REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET (gives newest posts directly).
   - name: reddit_hiring
+    label: "Reddit (official API)"
+    description: "r/forhire, r/hiring ... newest [Hiring] posts with exact creation time; needs free API keys"
     kind: reddit_api
     enabled: false            # set true once REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET are in .env
     options:
@@ -96,6 +135,7 @@ sources:
   # Example public tender / RFP feed. Verify the portal's terms first and
   # record them in the compliance doc, then set enabled: true.
   - name: example_rfp_feed
+    label: "Example RFP feed (RSS)"
     kind: rss
     enabled: false
     options:

@@ -7,6 +7,9 @@ raw_items      every item a collector returned, kept for audit (TTL 30 days)
 runs           one document per collection / scoring run
 suppression    opted-out or deletion-requested contacts (never contacted again)
 labels_audit   history of manual verification decisions
+deleted_leads  tombstones of leads the user deleted (ids + content hash only) so they are not re-collected
+llm_cache      Groq classifications keyed by sha256(analysis config + post text)
+llm_usage      one document per Groq API call: tokens, latency, status (no prompt text)
 content        content items to distribute (title, body, url, per-platform copy)
 publications   every publish attempt / manual task, per platform
 """
@@ -48,6 +51,10 @@ def ensure_indexes(db: Database) -> None:
     db.raw_items.create_index([("fetched_at", ASCENDING)], expireAfterSeconds=30 * 24 * 3600, name="ttl_raw")
     db.suppression.create_index([("key", ASCENDING)], unique=True, name="uniq_key")
     db.runs.create_index([("started_at", DESCENDING)], name="started_at")
+    db.deleted_leads.create_index([("source_id_key", ASCENDING)], unique=True, name="uniq_deleted_key")
+    db.deleted_leads.create_index([("fingerprint", ASCENDING)], name="deleted_fingerprint")
+    db.llm_cache.create_index([("key", ASCENDING)], unique=True, name="uniq_cache_key")
+    db.llm_usage.create_index([("at", DESCENDING)], name="usage_at")
     db.content.create_index([("created_at", DESCENDING)], name="created_at")
     db.publications.create_index([("content_id", ASCENDING), ("platform", ASCENDING)], name="content_platform")
     db.publications.create_index([("attempted_at", DESCENDING)], name="attempted_at")

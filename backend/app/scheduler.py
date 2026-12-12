@@ -22,8 +22,14 @@ def _collect_job(settings: Settings) -> None:
 
 
 def _score_job(settings: Settings) -> None:
+    from .llm import LLMError
+
     db = get_db()
-    log.info("scoring run: %s", score_pending(db, settings))
+    try:
+        log.info("scoring run: %s", score_pending(db, settings))
+    except LLMError as exc:  # e.g. GROQ_API_KEY missing: leads stay pending, say so loudly
+        log.error("scheduled scoring did not run: %s", exc)
+        return
     # Agent-Reach enrichment agent: find published emails for newly qualified leads
     if AgentReachClient(settings.agent_reach_bin).available():
         log.info("enrichment run (agent-reach web read): %s", enrich_qualified(db, settings))

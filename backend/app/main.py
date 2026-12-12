@@ -24,7 +24,15 @@ async def lifespan(app: FastAPI):
         from .scoring.service import score_pending
 
         logging.getLogger(__name__).info("demo seed: %s", seed(db, s))
-        score_pending(db, s)
+        if s.scoring_backend == "llm" and not s.groq_api_key:
+            logging.getLogger(__name__).warning(
+                "demo seed: GROQ_API_KEY not set - demo leads are scored with the heuristic (explicit, demo only)")
+            score_pending(db, s.model_copy(update={"scoring_backend": "heuristic"}))
+        else:
+            score_pending(db, s)
+    from .config import env_diagnostics
+    for w in env_diagnostics(s)["warnings"]:
+        logging.getLogger("leadgen.config").warning(w)
     sched = None
     if s.scheduler_enabled:
         from .scheduler import start_scheduler
