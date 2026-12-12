@@ -155,7 +155,7 @@ def test_agent_reach_reddit_via_web_filters_and_reads_full_post(settings, monkey
             {"title": "Hiring trends 2026", "url": "https://blog.test/hiring", "text": "x"},
         ]},
         ("web", "search", "q2"): {"ok": False, "error": {"code": "RATE_LIMITED", "message": "slow"}},
-        ("web", "read", post): {"ok": True, "items": [
+        ("web", "read", post): {"ok": True, "backend": "jina", "items": [
             {"url": post, "text": "Full post: need React + FastAPI dev, remote, $40/hr", "published_at": "2026-11-05T10:00:00Z"}]},
     })
     c = AgentReachCollector("ar_reddit", {
@@ -165,7 +165,7 @@ def test_agent_reach_reddit_via_web_filters_and_reads_full_post(settings, monkey
     assert [i.url for i in items] == [post]                       # for-hire + off-site dropped
     assert items[0].text.startswith("Full post") and items[0].posted_at.day == 5
     assert items[0].date_source == "page_published"
-    assert items[0].extra["collected_via"] == "agent-reach web search + web read"
+    assert items[0].extra["collected_via"] == "agent-reach web search + web read (jina)"
     assert calls[0][0].endswith("agent-reach.exe") and ["web", "read", post] in [c[1:4] for c in calls]
 
 

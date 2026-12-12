@@ -30,7 +30,7 @@ class GitHubIssuesCollector(Collector):
         queries = self.options.get("queries", DEFAULT_QUERIES)
         # Coarse server-side pre-filter (date granularity); the exact window is
         # enforced afterwards by pipeline.recency for every item.
-        since = (datetime.now(timezone.utc) - timedelta(days=self.settings.recency_days)).date().isoformat()
+        since = self.earliest().date().isoformat()
         per_page = int(self.options.get("per_page", 50))
         with self.http() as client:
             client.headers["Accept"] = "application/vnd.github+json"

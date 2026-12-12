@@ -4,10 +4,14 @@ import Overview from "./Overview.jsx";
 import LeadReview from "./LeadReview.jsx";
 import Sources from "./Sources.jsx";
 import Publishing from "./Publishing.jsx";
+import CollectPanel from "./CollectPanel.jsx";
+import GroqPanel from "./GroqPanel.jsx";
+import { loadWindow, saveWindow, windowParams, windowValid } from "./timeWindow.js";
 
 const TABS = [
   ["review", "Lead review"],
   ["overview", "Overview"],
+  ["groq", "Groq usage"],
   ["publishing", "Publishing"],
   ["sources", "Sources & compliance"],
 ];
@@ -16,6 +20,12 @@ export default function App() {
   const [tab, setTab] = useState("review");
   const [reviewer, setReviewer] = useState(() => localStorage.getItem("reviewer") || "");
   const [toast, setToast] = useState(null);
+  const [timeWindow, setTimeWindowState] = useState(loadWindow);
+  const [reloadKey, setReloadKey] = useState(0);
+  const setTimeWindow = (w) => {
+    setTimeWindowState(w);
+    saveWindow(w);
+  };
 
   useEffect(() => {
     try {
@@ -41,7 +51,7 @@ export default function App() {
     <div className="app">
       <header className="topbar">
         <div className="brand">
-          <span className="dot" /> Lead Discovery <small>FYDP · v0.4</small>
+          <span className="dot" /> Lead Discovery <small>FYDP · v0.5</small>
         </div>
         <nav>
           {TABS.map(([k, l]) => (
@@ -57,14 +67,26 @@ export default function App() {
             value={reviewer}
             onChange={(e) => setReviewer(e.target.value)}
           />
-          <button onClick={() => run(api.collect, "Collection")}>Run collection</button>
           <button onClick={() => run(() => api.score(false), "Scoring")}>Score new</button>
           <a className="btn ghost" href={api.exportUrl}>Export labels</a>
-          <a className="btn ghost" href={api.leadsExportUrl}>Export leads</a>
+          <a className="btn ghost" href={api.leadsExportUrl(windowValid(timeWindow) ? windowParams(timeWindow) : {})}>
+            Export leads
+          </a>
         </div>
       </header>
       <main>
-        {tab === "review" && <LeadReview reviewer={reviewer} notify={notify} />}
+        {tab === "review" && (
+          <>
+            <CollectPanel
+              timeWindow={timeWindow}
+              setTimeWindow={setTimeWindow}
+              notify={notify}
+              onRunFinished={() => setReloadKey((k) => k + 1)}
+            />
+            <LeadReview reviewer={reviewer} notify={notify} timeWindow={timeWindow} reloadKey={reloadKey} />
+          </>
+        )}
+        {tab === "groq" && <GroqPanel notify={notify} />}
         {tab === "overview" && <Overview />}
         {tab === "publishing" && <Publishing notify={notify} />}
         {tab === "sources" && <Sources notify={notify} />}

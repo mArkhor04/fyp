@@ -33,6 +33,16 @@ class Collector(ABC):
         self.name = name
         self.options = options or {}
         self.settings = settings
+        # TimeWindow of the current run (set by run_collection); collectors use it to
+        # skip obviously old results early. The binding check is pipeline.recency.
+        self.window = None
+
+    def earliest(self):
+        """Earliest acceptable publication time for this run (UTC)."""
+        from ..pipeline.recency import TimeWindow
+
+        w = self.window or TimeWindow.last_days(self.settings.recency_days)
+        return w.bounds()[0]
 
     @abstractmethod
     def collect(self) -> Iterable[RawItem]:

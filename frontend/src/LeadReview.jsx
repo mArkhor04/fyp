@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "./api.js";
+import { windowParams, windowValid } from "./timeWindow.js";
 
 const STATUSES = ["", "new", "qualified", "uncertain", "scored", "rejected", "expired", "suppressed", "contacted"];
 const CRITERIA = [
@@ -27,7 +28,7 @@ function ScorePill({ score }) {
   );
 }
 
-export default function LeadReview({ reviewer, notify }) {
+export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) {
   const [filters, setFilters] = useState({ status: "", source: "", q: "", labelled: "", sort: "score" });
   const [page, setPage] = useState(1);
   const [data, setData] = useState({ items: [], total: 0, page_size: 25 });
@@ -38,13 +39,15 @@ export default function LeadReview({ reviewer, notify }) {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      setData(await api.leads({ ...filters, page, page_size: 25 }));
+      // the backend applies the time window to the ORIGINAL publication time
+      const w = windowValid(timeWindow) ? windowParams(timeWindow) : {};
+      setData(await api.leads({ ...filters, ...w, page, page_size: 25 }));
     } catch (e) {
       notify(`Could not load leads: ${e.message}`, "error");
     } finally {
       setLoading(false);
     }
-  }, [filters, page, notify]);
+  }, [filters, page, notify, timeWindow, reloadKey]);
 
   useEffect(() => {
     load();
@@ -90,6 +93,34 @@ export default function LeadReview({ reviewer, notify }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [label, data.items.length]);
 
+  const remove = async (lead) => {
+    if (!window.confirm(`Permanently delete this lead?\n\n"${lead.title}"\n\nIt is removed from the database and will not be collected again.`))
+      return;
+    try {
+      await api.deleteLead(lead.id);
+      setData((d) => ({ ...d, total: d.total - 1, items: d.items.filter((x) => x.id !== lead.id) }));
+      setSel((i) => Math.max(0, Math.min(i, data.items.length - 2)));
+      notify("Lead deleted");
+    } catch (e) {
+      notify(`Delete failed: ${e.message}`, "error");
+    }
+  };
+
+  const removeAll = async () => {
+    if (!window.confirm("Delete ALL stored leads permanently?\n\nThis removes every lead, its label history, collected raw posts and cached Groq results from the database. It cannot be undone."))
+      return;
+    if (window.prompt('Type DELETE to confirm deleting all leads') !== "DELETE") return notify("Nothing deleted");
+    try {
+      const r = await api.deleteAllLeads();
+      notify(`Deleted ${r.deleted.leads} leads`);
+      setPage(1);
+      setSel(0);
+      load();
+    } catch (e) {
+      notify(`Delete all failed: ${e.message}`, "error");
+    }
+  };
+
   const set = (k) => (e) => {
     setPage(1);
     setSel(0);
@@ -121,7 +152,10 @@ export default function LeadReview({ reviewer, notify }) {
           </select>
         </div>
         <div className="meta">
-          {loading ? "Loading…" : `${data.total} leads`} · keys: <kbd>j</kbd>/<kbd>k</kbd> move, <kbd>r</kbd>{" "}
+          <button className="danger tiny" onClick={removeAll} title="Permanently delete every stored lead">
+            Delete all leads
+          </button>{" "}
+          {loading ? "Loading…" : `${data.total} leads`} {data.window && <>published in the {data.window}</>} · keys: <kbd>j</kbd>/<kbd>k</kbd> move, <kbd>r</kbd>{" "}
           relevant, <kbd>i</kbd> irrelevant
         </div>
         <table>
@@ -132,6 +166,7 @@ export default function LeadReview({ reviewer, notify }) {
               <th>Source</th>
               <th>Posted</th>
               <th>Label</th>
+              <th></th>
             </tr>
           </thead>
           <tbody>
@@ -161,6 +196,19 @@ export default function LeadReview({ reviewer, notify }) {
                   ) : (
                     <span className="tag muted">{l.status}</span>
                   )}
+                </td>
+                <td>
+                  <button
+                    className="icon"
+                    title="Delete this lead"
+                    aria-label={`Delete lead ${l.title}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      remove(l);
+                    }}
+                  >
+                    🗑
+                  </button>
                 </td>
               </tr>
             ))}
@@ -204,6 +252,9 @@ export default function LeadReview({ reviewer, notify }) {
               </button>
               <button className="no" onClick={() => label(false)}>
                 ✕ Irrelevant (i)
+              </button>
+              <button className="danger" onClick={() => remove(detail)}>
+                Delete
               </button>
               {detail.label && (
                 <button

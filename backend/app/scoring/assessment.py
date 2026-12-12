@@ -163,6 +163,30 @@ def platform_seeker_label(lead: dict) -> Optional[str]:
     return None
 
 
+# --- tentative intent (can only DOWNGRADE to uncertain) ------------------------------------
+
+# a hedge word that modifies the hiring action itself ("could maybe help", "thinking about
+# hiring") - not hedges about details such as "budget maybe $5k"
+HEDGE_RE = re.compile(
+    r"\b(?:maybe|might|possibly|perhaps)\s+(?:\w+\s+){0,2}?(?:help|hire|hiring|need|want|look|outsource|"
+    r"get someone|find someone|pay someone|work with)\w*"
+    r"|\b(?:thinking|thought)\s+(?:about|of)\s+(?:hiring|outsourcing|getting someone|finding someone|paying someone)"
+    r"|\bconsidering\s+(?:hiring|outsourcing|getting someone)"
+    r"|\b(?:not sure|wondering)\s+(?:if|whether)\s+(?:i|we)\s+(?:should|need|want)\b", re.I)
+UNDECIDED_RE = re.compile(r"\b(?:not sure (?:yet|if|whether)|haven'?t decided|undecided|"
+                          r"(?:still )?deciding whether|might (?:just )?do it myself|"
+                          r"(?:if|whether) i(?:'ll| will)? (?:do|build) it myself)\b", re.I)
+
+
+def tentative_reason(evidence: str, title: str, text: str) -> Optional[str]:
+    if evidence and HEDGE_RE.search(evidence):
+        return f"tentative intent in the hiring sentence (\"{HEDGE_RE.search(evidence).group(0)}\")"
+    m = UNDECIDED_RE.search(f"{title}\n{text}")
+    if m:
+        return f"author is undecided (\"{m.group(0)}\")"
+    return None
+
+
 # --- the decision ------------------------------------------------------------------------
 
 def finalize(raw: dict, lead: dict, recency: RecencyResult, *, scorer: str,
@@ -183,7 +207,8 @@ def finalize(raw: dict, lead: dict, recency: RecencyResult, *, scorer: str,
     verified = evidence_in_text(evidence, lead.get("title") or "", lead.get("text") or "")
 
     reasons: list[str] = []
-    zero = False        # score forced to 0
+    zero = False        # score forced to 0 AND decision rejected
+    no_points = False   # score forced to 0, decision decided by the other rules
     uncertain = False   # cannot be qualified
 
     # 1. deterministic recency (the model's own opinion on dates is ignored)
@@ -215,16 +240,22 @@ def finalize(raw: dict, lead: dict, recency: RecencyResult, *, scorer: str,
         reasons.append(f"no hiring request (intent: {intent})")
         lead_type, zero = "not_a_lead", True
 
-    # 6. must be a development / implementation / technical service
-    if not zero and (is_technical is False or category == "Non-Technical" or criteria["service_relevance"] == 0):
+    ambiguous = intent == "unclear" or lead_type == "unclear"
+
+    # 6. must be a development / implementation / technical service. When the model says
+    #    the intent itself is unclear, zero points express that doubt - not irrelevance.
+    if not zero and (is_technical is False or category == "Non-Technical"
+                     or (criteria["service_relevance"] == 0 and not ambiguous)):
         reasons.append("not a request for development, implementation or technical services")
         zero = True
 
     # 7. keyword relevance never compensates for missing hiring intent
     if not zero and criteria["hiring_intent"] == 0:
-        if intent == "looking_to_hire":
-            reasons.append("intent label and hiring-intent score disagree")
-            uncertain = True
+        if intent == "looking_to_hire" or ambiguous:
+            # no hiring intent scored: topic relevance must not produce a score, but an
+            # ambiguous post goes to human review instead of being thrown away
+            reasons.append("no hiring intent scored; ambiguous post kept for review with score 0")
+            uncertain = no_points = True
         else:
             reasons.append("no clear intent to hire or outsource")
             zero = True
@@ -240,8 +271,12 @@ def finalize(raw: dict, lead: dict, recency: RecencyResult, *, scorer: str,
         if not verified:
             reasons.append("hiring evidence is missing or not found verbatim in the post")
             uncertain = True
+        tentative = tentative_reason(evidence if verified else "", lead.get("title") or "", lead.get("text") or "")
+        if tentative:
+            reasons.append(tentative)
+            uncertain = True
 
-    if zero:
+    if zero or no_points:
         criteria = {k: 0 for k in CRITERIA_MAX}
     total = int(sum(criteria.values()))
 

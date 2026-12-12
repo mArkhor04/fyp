@@ -46,27 +46,38 @@ from typing import Any, Iterable, Optional
 from urllib.parse import urlsplit
 
 from ..models import RawItem
-from ..pipeline.recency import cutoff_for, parse_publication_date
+from ..pipeline.recency import parse_publication_date
 from .base import Collector, CollectorError
 
 # channel -> actions we allow, with the reason recorded for the compliance doc
+# Verified against Agent-Reach v1.6.1 (`agent-reach channels`, agent_reach/channels/*.py).
+# channel -> allowed actions, the ONLY backend that may serve them (None = the
+# channel's own default backend), and why it is acceptable.
 ALLOWED_CHANNELS: dict[str, dict[str, Any]] = {
-    "github": {"actions": {"search", "read"},
-               "why": "GitHub REST API (documented); gh CLI or public API backend"},
-    "web": {"actions": {"search", "read"},
-            "why": "Exa search index + Jina Reader for public pages; we only read pages "
-                   "that publish contact channels, respecting robots.txt (see enrichment)"},
+    "web": {"actions": {"search", "read"}, "backend": None,
+            "why": "Exa hosted search (no key) + Jina Reader for public pages; no login, no browser"},
+    "github": {"actions": {"search", "read"}, "backend": None,
+               "why": "GitHub REST API (gh CLI or public API); documented"},
+    "v2ex": {"actions": {"node", "read", "hot"}, "backend": None,
+             "why": "V2EX's public JSON API (/api/topics/show.json); no login"},
+    # Platform searches only through `--backend public-web`: Agent-Reach then runs an
+    # Exa search scoped with site: filters and never falls back to the browser. The
+    # platform itself is not contacted; its default `opencli` backend (a logged-in
+    # browser session) stays blocked.
+    "reddit": {"actions": {"search"}, "backend": "public-web",
+               "why": "search-index results for reddit.com/r/ only; the opencli browser backend is blocked"},
+    "twitter": {"actions": {"search"}, "backend": "public-web",
+                "why": "search-index results for x.com only; the opencli browser backend is blocked"},
+    "facebook": {"actions": {"search"}, "backend": "public-web",
+                 "why": "search-index results for facebook.com only; the opencli browser backend is blocked"},
 }
 
 BLOCKED_CHANNELS: dict[str, str] = {
-    "linkedin": "Out of scope in proposal; User Agreement prohibits scraping/automation",
-    "twitter": "Browser-session automation, not the documented X API",
-    "facebook": "Browser-session automation; Meta terms prohibit automated collection",
-    "instagram": "Browser-session automation; Meta terms prohibit automated collection",
-    "reddit": "Agent-Reach's reddit channel drives a logged-in browser. Public reddit posts are "
-              "reached through the `web` channel instead (Exa index + Jina Reader, no login)",
-    "xiaohongshu": "Browser-session automation; not a target market",
-    "boss": "Browser-session automation; job-seeker platform, not a target market",
+    "linkedin": "Out of scope in the project proposal; LinkedIn's User Agreement prohibits scraping "
+                "and automation (public-web route reads LinkedIn pages through a third party)",
+    "instagram": "Browser-session automation (opencli); its search finds users, not posts",
+    "xiaohongshu": "Browser-session automation (opencli); not a target market",
+    "boss": "Browser-session automation; a job-seeker recruiting platform, not a client market",
 }
 
 
@@ -74,7 +85,7 @@ class PolicyViolation(CollectorError):
     pass
 
 
-def check_policy(channel: str, action: str) -> None:
+def check_policy(channel: str, action: str, backend: Optional[str] = None) -> None:
     if channel in BLOCKED_CHANNELS:
         raise PolicyViolation(f"Agent-Reach channel '{channel}' is blocked: {BLOCKED_CHANNELS[channel]}")
     rule = ALLOWED_CHANNELS.get(channel)
@@ -82,6 +93,11 @@ def check_policy(channel: str, action: str) -> None:
         raise PolicyViolation(f"Agent-Reach channel '{channel}' has not been reviewed for compliance")
     if action not in rule["actions"]:
         raise PolicyViolation(f"Agent-Reach action '{channel} {action}' is not allowed")
+    if rule["backend"] is not None and backend != rule["backend"]:
+        raise PolicyViolation(f"Agent-Reach '{channel} {action}' is only allowed with --backend "
+                              f"{rule['backend']} ({rule['why']})")
+    if rule["backend"] is None and backend not in (None,):
+        raise PolicyViolation(f"Agent-Reach '{channel}': backend override '{backend}' is not allowed")
 
 
 def resolve_binary(binary: str) -> Optional[str]:
@@ -116,15 +132,37 @@ class AgentReachClient:
     def available(self) -> bool:
         return self.path() is not None
 
-    def call(self, channel: str, action: str, *args: str, limit: Optional[int] = None) -> list[dict]:
-        check_policy(channel, action)
+    def call(self, channel: str, action: str, *args: str, limit: Optional[int] = None,
+             backend: Optional[str] = None) -> list[dict]:
+        return self.call_envelope(channel, action, *args, limit=limit, backend=backend)["items"]
+
+    def call_envelope(self, channel: str, action: str, *args: str, limit: Optional[int] = None,
+                      backend: Optional[str] = None) -> dict:
+        """Run one policy-checked command; return the full JSON envelope (ok=True only).
+
+        The envelope's `backend` says which backend really answered (e.g. `jina` or
+        its `exa` fallback for `web read`), which decides whether a date is trusted."""
+        check_policy(channel, action, backend)
+        return self._run([channel, action, *args], limit=limit, backend=backend, what=f"{channel} {action}")
+
+    def meta(self, *argv: str) -> dict:
+        """Unpoliced read-only metadata commands: `channels`, `doctor`."""
+        if argv[0] not in ("channels", "doctor"):
+            raise PolicyViolation(f"agent-reach {argv[0]} is not a metadata command")
+        return self._run(list(argv), what=argv[0], timeout_flag=False)
+
+    def _run(self, args: list[str], limit: Optional[int] = None, backend: Optional[str] = None,
+             what: str = "", timeout_flag: bool = True) -> dict:
         exe = self.path() if self._runner is subprocess.run else self.binary
         if exe is None:
             raise CollectorError(INSTALL_HINT)
-        argv = [exe, channel, action, *args]
+        argv = [exe, *args]
         if limit is not None:
             argv += ["--limit", str(limit)]
-        argv += ["--timeout", str(int(self.timeout))]
+        if backend:
+            argv += ["--backend", backend]
+        if timeout_flag:
+            argv += ["--timeout", str(int(self.timeout))]
         # Force UTF-8 both ways: on Windows the console code page would otherwise
         # garble non-English titles in Agent-Reach's JSON output.
         env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
@@ -134,7 +172,7 @@ class AgentReachClient:
         except FileNotFoundError as exc:
             raise CollectorError(INSTALL_HINT) from exc
         except subprocess.TimeoutExpired as exc:
-            raise CollectorError(f"agent-reach {channel} {action} timed out") from exc
+            raise CollectorError(f"agent-reach {what} timed out") from exc
         try:
             envelope = json.loads(proc.stdout)
         except json.JSONDecodeError as exc:
@@ -142,8 +180,14 @@ class AgentReachClient:
             raise CollectorError(f"agent-reach returned non-JSON output: {detail!r}") from exc
         if not envelope.get("ok"):
             err = envelope.get("error") or {}
-            raise CollectorError(f"agent-reach {channel} {action}: {err.get('code')}: {err.get('message')}")
-        return envelope.get("items", [])
+            attempts = (envelope.get("meta") or {}).get("attempts") or []
+            paused = next((a for a in attempts if a.get("skipped") and a.get("retry_after_seconds")), None)
+            msg = f"agent-reach {what}: {err.get('code')}: {err.get('message')}"
+            if paused:
+                msg += f" (Agent-Reach paused this backend for {paused['retry_after_seconds']}s after a failure)"
+            raise CollectorError(msg)
+        envelope.setdefault("items", [])
+        return envelope
 
 
 # Marketplaces / job boards / talent agencies: their pages advertise *developers
@@ -180,39 +224,107 @@ def _host(url: str) -> str:
     return urlsplit(url).netloc.lower().removeprefix("www.").removeprefix("old.")
 
 
+# X/Twitter post ids are "snowflakes": the top bits are milliseconds since the
+# Twitter epoch, so a status URL carries its own exact creation time.
+_TWITTER_STATUS_RE = re.compile(r"^https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/[^/]+/status(?:es)?/(\d{15,20})")
+_TWITTER_EPOCH_MS = 1288834974657
+
+
+def twitter_snowflake_time(url: str) -> Optional[datetime]:
+    m = _TWITTER_STATUS_RE.match(url or "")
+    if not m:
+        return None
+    ms = (int(m.group(1)) >> 22) + _TWITTER_EPOCH_MS
+    try:
+        return datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+PLATFORM_CHANNELS = {"reddit", "twitter", "facebook"}  # never page-read: no fetching from the platform
+
+
 class AgentReachCollector(Collector):
-    """Lead collection through Agent-Reach.
+    """Lead collection through Agent-Reach (the primary discovery engine).
 
     sources.yaml options
     --------------------
-    channel / action     web search (default) or github search
-    queries              list of search queries (Exa semantic search)
-    limit                results per query (default 10)
+    channel / action     web search (default) | reddit/twitter/facebook search (public-web
+                         backend only) | v2ex node
+    backend              must match the policy (public-web for reddit/twitter/facebook)
+    queries              search queries (search actions)
+    nodes                V2EX node names (v2ex node), e.g. ["outsourcing"]
+    limit                results per query / node (default 10)
     exclude_hosts        extra domains to drop (marketplaces like upwork.com, fiverr.com,
                          freelancer.com, linkedin.com are always dropped)
     url_contains         keep only results whose URL contains one of these strings
-                         (e.g. ["reddit.com/r/forhire", "reddit.com/r/hiring"])
     title_include        regex; keep only results whose title matches (e.g. "\\[hiring\\]")
     title_exclude        regex; drop results whose title matches (e.g. "\\[for hire\\]")
-    read_full            true -> `agent-reach web read` each kept result to get the full
-                         text and the page's own publication date. REQUIRED for web
-                         results to become leads: search-index dates are never
-                         accepted as publication dates (see pipeline.recency).
+    read_full            web channel only: `agent-reach web read` each kept result for the full
+                         text and the page's own publication date (Jina Reader). REQUIRED for
+                         web results to become leads: search-index dates are never accepted.
     max_reads            cap on web-read calls per run (default 30)
-    add_current_month    append the current month and year to every query, e.g.
-                         "... November 2026" (biases the search towards fresh posts)
+    add_current_month    append the current month and year to every query
+
+    Publication dates by route
+    --------------------------
+    v2ex node            API `created` (creation time)               -> platform_created
+    twitter search       decoded from the status id (snowflake)      -> platform_id
+    web read (Jina)      the page's own "Published Time" metadata    -> page_published
+    any search result    the search index's date (Exa)               -> NOT accepted
+    web read via Exa     (fallback when Jina fails) index date       -> NOT accepted
     """
 
     kind = "agent_reach"
+
+    def _client(self) -> "AgentReachClient":
+        return AgentReachClient(self.settings.agent_reach_bin, self.settings.agent_reach_timeout)
 
     def collect(self) -> Iterable[RawItem]:
         o = self.options
         channel = o.get("channel", "web")
         action = o.get("action", "search")
-        check_policy(channel, action)  # fail fast, before any network call
-        client = AgentReachClient(self.settings.agent_reach_bin, self.settings.agent_reach_timeout)
+        backend = o.get("backend")
+        check_policy(channel, action, backend)  # fail fast, before any network call
+        client = self._client()
         if not client.available():
             raise CollectorError(INSTALL_HINT)
+        if channel == "v2ex" and action == "node":
+            yield from self._v2ex(client, o)
+        else:
+            yield from self._search(client, o, channel, action, backend)
+
+    # -- V2EX -------------------------------------------------------------------
+    def _v2ex(self, client: "AgentReachClient", o: dict) -> Iterable[RawItem]:
+        limit = int(o.get("limit", 20))
+        errors, got = [], 0
+        for node in o.get("nodes", ["outsourcing"]):
+            try:
+                items = client.call("v2ex", "node", node, limit=limit)
+            except PolicyViolation:
+                raise
+            except CollectorError as e:
+                errors.append(str(e))
+                continue
+            for it in items:
+                url = it.get("url")
+                if not url:
+                    continue
+                got += 1
+                yield RawItem(
+                    source=self.name, source_id=url, url=url, title=(it.get("title") or "").strip() or url,
+                    text=(it.get("text") or "")[:20000], author=it.get("author"),
+                    posted_at=parse_publication_date(it.get("published_at")),
+                    date_source="platform_created" if it.get("published_at") else None,
+                    extra={"agent_reach_channel": "v2ex", "collected_via": "agent-reach v2ex node",
+                           "node": node, "site": "v2ex.com"},
+                )
+        if errors and not got:
+            raise CollectorError("; ".join(dict.fromkeys(errors))[:500])
+
+    # -- search (web / platform public-web) ----------------------------------------
+    def _search(self, client: "AgentReachClient", o: dict, channel: str, action: str,
+                backend: Optional[str]) -> Iterable[RawItem]:
         limit = int(o.get("limit", 10))
         url_contains = [u.lower() for u in o.get("url_contains", [])]
         exclude_hosts = {h.lower().removeprefix("www.") for h in o.get("exclude_hosts", [])}
@@ -223,16 +335,18 @@ class AgentReachCollector(Collector):
         seen: set[str] = set()
         errors: list[str] = []
         now = datetime.now(timezone.utc)
-        cutoff = cutoff_for(self.settings.recency_days, now)
+        cutoff = self.earliest()
         suffix = now.strftime(" %B %Y") if o.get("add_current_month") else ""
 
         for q in [f"{q}{suffix}" for q in o.get("queries", [])]:
             try:
-                results = client.call(channel, action, q, limit=limit)
+                results = client.call(channel, action, q, limit=limit, backend=backend)
             except PolicyViolation:
                 raise
             except CollectorError as e:  # one failing query must not stop the others
                 errors.append(str(e))
+                if "paused this backend" in str(e):
+                    break  # Agent-Reach itself paused the provider; further queries would be skipped
                 continue
             fetched_at = datetime.now(timezone.utc)
             for it in results:
@@ -250,21 +364,21 @@ class AgentReachCollector(Collector):
                     continue
                 seen.add(url)
                 text = it.get("text") or ""
-                via = f"agent-reach {channel} {action}"
-                # The search result's date comes from the search engine's index
-                # (Exa). It may be an index/crawl date, so it is NEVER accepted as
-                # the publication date. It is only used to skip page reads for
-                # results the index already says are old (a page is never newer
-                # than its first indexing).
+                via = f"agent-reach {channel} {action}" + (f" --backend {backend}" if backend else "")
+                # The search result's date comes from the search engine's index (Exa). It
+                # may be an index/crawl date, so it is NEVER used as the publication date;
+                # it only lets us skip page reads for results the index already calls old.
                 index_date = parse_publication_date(it.get("published_at"), fetched_at)
                 published, date_source = None, None
-                if channel == "github":
-                    published, date_source = index_date, "platform_created" if index_date else None
+                if channel == "twitter":
+                    published = twitter_snowflake_time(url)
+                    date_source = "platform_id" if published else None
                 too_old = index_date is not None and index_date < cutoff
                 if read_full and reads_left > 0 and not too_old and date_source is None:
                     reads_left -= 1
                     try:
-                        page = client.call("web", "read", url)
+                        env = client.call_envelope("web", "read", url)
+                        page = env["items"]
                         page_text = (page[0].get("text") or "") if page else ""
                         if is_block_page(page_text):
                             errors.append(f"{_host(url)} blocked the page reader")
@@ -272,9 +386,10 @@ class AgentReachCollector(Collector):
                             if len(page_text) > len(text):
                                 text = page_text
                             page_date = parse_publication_date(page[0].get("published_at"), datetime.now(timezone.utc))
-                            if page_date is not None:  # read from the page's own metadata
+                            # only Jina reads the page's own metadata; the Exa fallback is index data
+                            if page_date is not None and env.get("backend") == "jina":
                                 published, date_source = page_date, "page_published"
-                            via += " + web read"
+                            via += f" + web read ({env.get('backend')})"
                     except CollectorError as e:
                         errors.append(str(e))
                 if is_block_page(text):
