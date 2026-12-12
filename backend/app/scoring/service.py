@@ -1,34 +1,48 @@
-"""Scoring service: recency gate -> classifier (Groq or heuristic) -> decision -> status.
+"""Scoring service: recency gate -> pre-filter -> cache -> Groq (batched) -> rules -> status.
 
-Order of operations for every lead
-----------------------------------
-1. Deterministic recency check on the stored publication date. Leads outside
-   the window are marked `expired` and NEVER sent to the LLM.
-2. Groq classification (scoring_backend = llm | auto-with-key), else the
-   heuristic. Both go through assessment.finalize().
-3. Status from the decision (qualified / uncertain / scored=rejected); a
-   manual label always wins.
+Order of operations
+-------------------
+1. Recency (deterministic): each lead is re-checked against the time window it
+   was collected under (`collection_window`, else RECENCY_DAYS). Outside ->
+   `expired`, never sent to Groq.
+2. Pre-filter (deterministic, PREFILTER_ENABLED): explicit job-seeker labels,
+   decisive self-promotion without any hiring request, and English posts with
+   neither hiring language nor a technical topic are rejected without Groq.
+3. Cache: a previous Groq answer for the same post text under the same analysis
+   configuration (model + prompt + services + text cut) is reused.
+4. Groq, GROQ_BATCH_SIZE posts per request; a post missing from a batch answer
+   is retried alone once.
+5. assessment.finalize() validates every answer and makes the decision.
+
+Backends (SCORING_BACKEND)
+--------------------------
+llm (default)  Groq only. Without GROQ_API_KEY scoring refuses to run (LLMNotConfigured).
+auto           Groq if GROQ_API_KEY is set, otherwise the heuristic - logged as a WARNING
+               and recorded on the run (`groq_skipped_reason`), never silent.
+heuristic      rule-based only (no API calls).
 
 Groq failure policy
 -------------------
-* transient (rate limit / timeout / outage): stop calling Groq for this run,
-  leave the remaining leads pending; they are retried on the next run.
-* auth / model not found: same, logged as a configuration error.
-* invalid answer for one lead: that lead falls back to the heuristic
-  (backend "heuristic", flagged `llm_fallback`).
+* rate limit / quota / timeout / outage / auth / unknown model: stop calling Groq
+  for this run, leave the remaining leads pending (retried next run).
+* invalid answer for a post: that post falls back to the heuristic, flagged
+  `llm_fallback` and counted as a fallback.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from datetime import datetime, timezone
 from typing import Optional
 
 from ..config import Settings
-from ..llm import LLMError, LLMInvalidResponse, LLMNotConfigured
+from ..llm import GroqLLM, LLMError, LLMInvalidResponse, LLMNotConfigured
+from ..llm.usage import UsageTracker
 from ..models import LeadStatus
-from ..pipeline.recency import RecencyResult, check_recency
+from ..pipeline.recency import RecencyResult, TimeWindow, check_recency
 from . import heuristic
+from .assessment import finalize
 from .llm import GroqScorer, to_score
 
 log = logging.getLogger(__name__)
@@ -55,8 +69,18 @@ def lead_date_source(lead: dict) -> Optional[str]:
     return "platform_created"   # HN / Reddit API / GitHub: creation timestamps
 
 
-def lead_recency(lead: dict, settings: Settings, now: Optional[datetime] = None) -> RecencyResult:
-    return check_recency(lead.get("posted_at"), settings.recency_days, now, lead_date_source(lead))
+def lead_window(lead: dict, settings: Settings, window: Optional[TimeWindow] = None) -> TimeWindow:
+    if lead.get("collection_window"):
+        return TimeWindow.from_dict(lead["collection_window"], settings.recency_days)
+    return window or TimeWindow.last_days(settings.recency_days)
+
+
+def lead_recency(lead: dict, settings: Settings, now: Optional[datetime] = None,
+                 window: Optional[TimeWindow] = None) -> RecencyResult:
+    """Check a stored lead. `window` (the user's current view) overrides the lead's own
+    collection window when given; otherwise the collection window (or RECENCY_DAYS) applies."""
+    w = window or lead_window(lead, settings)
+    return check_recency(lead.get("posted_at"), w, now, lead_date_source(lead))
 
 
 def status_after_score(lead: dict, value: float, threshold: float, decision: Optional[str] = None,
@@ -78,10 +102,10 @@ def status_after_score(lead: dict, value: float, threshold: float, decision: Opt
 
 
 def expire_stale(db, settings: Settings, now: Optional[datetime] = None) -> int:
-    """Mark every stored lead whose publication date left the window as expired."""
+    """Mark every stored lead whose publication date left its collection window as expired."""
     n = 0
     q = {"status": {"$nin": FINAL_STATUSES + [LeadStatus.EXPIRED.value]}}
-    for lead in db.leads.find(q, {"posted_at": 1, "date_source": 1, "extra": 1}):
+    for lead in db.leads.find(q, {"posted_at": 1, "date_source": 1, "extra": 1, "collection_window": 1}):
         rec = lead_recency(lead, settings, now)
         if not rec.valid:
             db.leads.update_one({"_id": lead["_id"]}, {"$set": {
@@ -92,77 +116,164 @@ def expire_stale(db, settings: Settings, now: Optional[datetime] = None) -> int:
     return n
 
 
-def _expired_score(lead: dict, rec: RecencyResult, settings: Settings):
-    # Never sent to the LLM: build the assessment deterministically.
-    from .assessment import finalize
+def _rules(settings: Settings) -> dict:
+    return dict(qualify_threshold=settings.qualify_threshold, uncertain_threshold=settings.uncertain_threshold,
+                min_confidence=settings.min_confidence, accept_employment_jobs=settings.accept_employment_jobs)
 
-    a = finalize({}, lead, rec, scorer="recency-gate", qualify_threshold=settings.qualify_threshold,
-                 uncertain_threshold=settings.uncertain_threshold, min_confidence=settings.min_confidence)
-    return to_score(a, "recency-gate")
+
+def _gate_score(lead: dict, rec: RecencyResult, settings: Settings, scorer: str, raw: dict | None = None):
+    """Deterministic decision without Groq (expired or pre-filtered)."""
+    a = finalize(raw or {}, lead, rec, scorer=scorer, **_rules(settings))
+    return to_score(a, scorer)
+
+
+def _prefilter_raw(reason: str) -> dict:
+    seeker = reason.startswith("job seeker")
+    return {"intent": "offering_services" if seeker else "other",
+            "lead_type": "job_seeker" if seeker else "not_a_lead",
+            "author_role": "job_seeker" if seeker else "other", "confidence": 0.9,
+            "reasoning": f"Rejected before Groq: {reason}."}
+
+
+def cache_key(scorer: GroqScorer, lead: dict) -> str:
+    content = f"{(lead.get('title') or '')[:300]}\n{scorer.post_text(lead)}"
+    return hashlib.sha256(f"{scorer.config_hash()}|{content}".encode()).hexdigest()
+
+
+def make_scorer(db, settings: Settings) -> GroqScorer:
+    tracker = UsageTracker(db)
+    return GroqScorer(settings, GroqLLM(settings, usage_sink=tracker.record, budget_used=tracker.tokens_today))
 
 
 def score_pending(db, settings: Settings, limit: int = 200, rescore: bool = False,
-                  llm: GroqScorer | None = None, now: Optional[datetime] = None) -> dict:
+                  llm: GroqScorer | None = None, now: Optional[datetime] = None,
+                  window: Optional[TimeWindow] = None, run_id=None) -> dict:
     q: dict = {} if rescore else {"score": None}
     q["status"] = {"$nin": FINAL_STATUSES}
 
     mode = settings.scoring_backend
-    llm = llm or GroqScorer(settings)
-    use_llm = mode == "llm" or (mode == "auto" and llm.available())
-    if mode == "llm" and not llm.available():
-        raise LLMNotConfigured("SCORING_BACKEND=llm but GROQ_API_KEY is not set")
+    scorer = llm or make_scorer(db, settings)
+    groq_ready = scorer.available()
+    skipped_reason = None
+    if mode == "llm" and not groq_ready:
+        raise LLMNotConfigured("SCORING_BACKEND=llm but GROQ_API_KEY is not set in backend/.env "
+                               "(.env.example is only a template and is never loaded)")
+    use_llm = mode in ("llm", "auto") and groq_ready
+    if mode == "auto" and not groq_ready:
+        skipped_reason = "GROQ_API_KEY not set: scored with the heuristic (SCORING_BACKEND=auto)"
+        log.warning(skipped_reason)
 
     done = {"scored": 0, "llm": 0, "heuristic": 0, "fallbacks": 0, "expired": 0, "deferred": 0,
+            "prefiltered": 0, "cache_hits": 0, "groq_requests": 0,
             "qualified": 0, "uncertain": 0, "rejected": 0}
     started = datetime.now(timezone.utc)
     llm_error: Optional[str] = None
 
-    for lead in list(db.leads.find(q).sort("collected_at", -1).limit(limit)):
-        rec = lead_recency(lead, settings, now)
-        sc = None
-        if not rec.valid:
-            sc = _expired_score(lead, rec, settings)
-            done["expired"] += 1
-        elif use_llm and llm_error is None:
-            try:
-                sc = llm.score(lead, rec)
-                done["llm"] += 1
-            except LLMInvalidResponse as exc:
-                log.warning("Groq returned an unusable answer for lead %s: %s; using heuristic", lead["_id"], exc)
-                done["fallbacks"] += 1
-            except LLMError as exc:
-                llm_error = f"{type(exc).__name__}: {exc}"
-                log.error("Groq scoring stopped for this run (%s); remaining leads stay pending", llm_error)
-        if sc is None and use_llm and llm_error is not None and rec.valid:
-            done["deferred"] += 1   # retry on the next run instead of a silent downgrade
-            continue
-        if sc is None:
-            sc = heuristic.score(lead, rec, settings)
-            done["heuristic"] += 1
-            if use_llm:
-                sc.assessment["llm_fallback"] = True
-        base = sc if sc.backend in ("heuristic", "recency-gate") else heuristic.score(lead, rec, settings)
+    def save(lead: dict, sc, rec: RecencyResult, cached: bool = False) -> None:
+        base = sc if sc.backend in ("heuristic", "recency-gate", "prefilter") else heuristic.score(lead, rec, settings)
+        if cached:
+            sc.assessment["from_cache"] = True
         decision = sc.assessment.get("decision")
         status = status_after_score(lead, sc.value, settings.qualify_threshold, decision, rec.valid)
-        db.leads.update_one(
-            {"_id": lead["_id"]},
-            {"$set": {"score": sc.model_dump(mode="python"),
-                      "baseline_score": base.model_dump(mode="python"),
-                      "recency": rec.as_dict(),
-                      "status": status}},
-        )
+        db.leads.update_one({"_id": lead["_id"]}, {"$set": {
+            "score": sc.model_dump(mode="python"), "baseline_score": base.model_dump(mode="python"),
+            "recency": rec.as_dict(), "status": status}})
         a = sc.assessment
-        decisions.info("scored lead=%s backend=%s decision=%s score=%s intent=%s conf=%s reasons=%s",
+        decisions.info("scored lead=%s backend=%s decision=%s score=%s intent=%s conf=%s cached=%s reasons=%s",
                        lead["_id"], sc.backend, decision, a.get("relevance_score"), a.get("intent"),
-                       a.get("confidence"), "; ".join(a.get("rejection_reasons") or []) or "-")
+                       a.get("confidence"), cached, "; ".join(a.get("rejection_reasons") or []) or "-")
         done["scored"] += 1
         if decision in done:
             done[decision] += 1
 
+    # ---- phase 1: deterministic gates and cache --------------------------------------
+    to_groq: list[tuple[dict, RecencyResult, str]] = []
+    for lead in list(db.leads.find(q).sort("collected_at", -1).limit(limit)):
+        rec = lead_recency(lead, settings, now, None if lead.get("collection_window") else window)
+        if not rec.valid:
+            save(lead, _gate_score(lead, rec, settings, "recency-gate"), rec)
+            done["expired"] += 1
+            continue
+        if not use_llm:
+            sc = heuristic.score(lead, rec, settings)
+            if skipped_reason:
+                sc.assessment["groq_skipped_reason"] = skipped_reason
+            save(lead, sc, rec)
+            done["heuristic"] += 1
+            continue
+        reason = heuristic.prefilter_reason(lead) if settings.prefilter_enabled else None
+        if reason:
+            save(lead, _gate_score(lead, rec, settings, "prefilter", _prefilter_raw(reason)), rec)
+            done["prefiltered"] += 1
+            continue
+        key = cache_key(scorer, lead)
+        hit = db.llm_cache.find_one({"key": key})
+        if hit:
+            save(lead, scorer.finalize(hit["raw"], lead, rec), rec, cached=True)
+            done["cache_hits"] += 1
+            continue
+        to_groq.append((lead, rec, key))
+
+    # ---- phase 2: Groq, batched ------------------------------------------------------------
+    def remember(key: str, raw: dict) -> None:
+        db.llm_cache.update_one({"key": key}, {"$set": {"key": key, "raw": raw, "model": scorer.model,
+                                                        "created_at": datetime.now(timezone.utc)}}, upsert=True)
+
+    def fallback(lead: dict, rec: RecencyResult, why: str) -> None:
+        log.warning("Groq gave no usable answer for lead %s (%s); using heuristic", lead["_id"], why)
+        sc = heuristic.score(lead, rec, settings)
+        sc.assessment["llm_fallback"] = True
+        sc.assessment["llm_fallback_reason"] = why[:200]
+        save(lead, sc, rec)
+        done["fallbacks"] += 1
+        done["heuristic"] += 1
+
+    leads_by_id = {id(x[0]): x for x in to_groq}
+    for batch in scorer.batches([x[0] for x in to_groq]):
+        if llm_error:
+            done["deferred"] += len(batch)
+            continue
+        items = [leads_by_id[id(lead)] for lead in batch]
+        try:
+            done["groq_requests"] += 1
+            raws = scorer.classify_batch(batch)
+        except LLMInvalidResponse as exc:
+            raws = [None] * len(batch)
+            if len(batch) == 1:
+                fallback(items[0][0], items[0][1], str(exc))
+                continue
+        except LLMError as exc:
+            llm_error = f"{type(exc).__name__}: {exc}"
+            log.error("Groq scoring paused for this run (%s); remaining leads stay pending", llm_error)
+            done["deferred"] += len(batch)
+            continue
+        for (lead, rec, key), raw in zip(items, raws):
+            if raw is None and llm_error is None:
+                try:  # missing from the batch answer: one retry on its own
+                    done["groq_requests"] += 1
+                    raw = scorer.classify(lead)
+                except LLMInvalidResponse as exc:
+                    fallback(lead, rec, str(exc))
+                    continue
+                except LLMError as exc:
+                    llm_error = f"{type(exc).__name__}: {exc}"
+                    log.error("Groq scoring paused for this run (%s)", llm_error)
+            if raw is None:
+                done["deferred"] += 1
+                continue
+            remember(key, raw)
+            save(lead, scorer.finalize(raw, lead, rec), rec)
+            done["llm"] += 1
+
     done["expired_existing"] = expire_stale(db, settings, now)
-    run = {"kind": "score", "started_at": started, "finished_at": datetime.now(timezone.utc), "totals": done}
+    run = {"kind": "score", "started_at": started, "finished_at": datetime.now(timezone.utc), "totals": done,
+           "backend": scorer.backend if use_llm else "heuristic"}
     if llm_error:
         run["llm_error"] = llm_error
+    if skipped_reason:
+        run["groq_skipped_reason"] = skipped_reason
+    if run_id is not None:
+        db.runs.update_one({"_id": run_id}, {"$set": {"score": run}})
     db.runs.insert_one(run)
     log.info("scoring totals: %s", done)
     return done

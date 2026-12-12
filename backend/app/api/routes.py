@@ -24,9 +24,15 @@ from ..models import (ContentIn, GenerateIn, Label, LabelIn, LeadStatus, ManualC
                       SuppressIn)
 from ..pipeline import suppression
 from ..pipeline.ingest import run_collection
-from ..pipeline.recency import cutoff_for
+from ..pipeline.recency import TimeWindow, WindowError, WINDOW_PRESETS, check_recency
 from ..publishing.service import ALL_PLATFORMS, build_publishers, complete_manual, distribute
-from ..scoring.service import lead_recency, score_pending, status_after_score
+from ..collectors import build_collectors_checked
+from ..collectors.catalog import lead_sources
+from ..config import env_diagnostics
+from ..llm.usage import UsageTracker, usage_summary
+from ..models import PipelineRunIn
+from ..scoring.llm import GroqScorer
+from ..scoring.service import cache_key, lead_date_source, lead_recency, make_scorer, score_pending, status_after_score
 
 router = APIRouter(prefix="/api")
 _job_lock = threading.Lock()
@@ -42,6 +48,16 @@ def jsonable(doc: Any) -> Any:
     if isinstance(doc, list):
         return [jsonable(v) for v in doc]
     return doc
+
+
+def window_from(s: Settings, window: Optional[str] = None, hours: Optional[float] = None,
+                start: Optional[str] = None, end: Optional[str] = None) -> TimeWindow:
+    """Validate the time window sent by the dashboard (HTTP 400 when invalid)."""
+    try:
+        return TimeWindow.from_request(preset=window, hours=hours, start=start, end=end,
+                                       default_days=s.recency_days)
+    except WindowError as exc:
+        raise HTTPException(400, f"invalid time window: {exc}")
 
 
 def _oid(lead_id: str) -> ObjectId:
@@ -87,16 +103,23 @@ def list_leads(
     page_size: int = Query(25, ge=1, le=200),
     include_expired: bool = False,
     decision: Optional[str] = Query(None, pattern="^(qualified|uncertain|rejected)$"),
+    window: Optional[str] = Query(None, description="preset: " + ", ".join(WINDOW_PRESETS)),
+    hours: Optional[float] = Query(None, gt=0),
+    start: Optional[str] = None,
+    end: Optional[str] = None,
     db=Depends(get_db),
     s: Settings = Depends(get_settings),
 ):
     flt: dict[str, Any] = {}
     if status:
         flt["status"] = status
+    w = window_from(s, window, hours, start, end)
     if not include_expired and status != LeadStatus.EXPIRED.value:
-        # final recency check at display time: the window is re-applied on every
-        # request, so a lead that aged out since scoring is never shown as fresh
-        flt["posted_at"] = {"$gte": cutoff_for(s.recency_days)}
+        # final recency check at display time, in the database query: the selected
+        # window is applied to the ORIGINAL publication time on every request, so a
+        # lead that aged out since it was collected is never shown as fresh
+        flt.update(w.mongo_filter())
+        flt["date_source"] = {"$nin": ["search_index", "updated", "retrieved", "unknown"]}
         if not status:
             flt["status"] = {"$ne": LeadStatus.EXPIRED.value}
     if decision:
@@ -114,7 +137,8 @@ def list_leads(
     total = db.leads.count_documents(flt)
     proj = {"text": 0, "extra.simhash": 0}
     cur = db.leads.find(flt, proj).sort([(key, direction), ("_id", -1)]).skip((page - 1) * page_size).limit(page_size)
-    return {"total": total, "page": page, "page_size": page_size, "items": jsonable(list(cur))}
+    return {"total": total, "page": page, "page_size": page_size, "window": w.describe(),
+            "items": jsonable(list(cur))}
 
 
 @router.get("/leads/{lead_id}")
@@ -158,6 +182,9 @@ def _locked(fn, *args, **kw):
         return
     try:
         fn(*args, **kw)
+    except Exception:  # background task: make the failure visible in the log
+        import logging
+        logging.getLogger(__name__).exception("background job %s failed", getattr(fn, "__name__", fn))
     finally:
         _job_lock.release()
 
@@ -176,6 +203,9 @@ def trigger_score(bg: BackgroundTasks, rescore: bool = False,
                   db=Depends(get_db), s: Settings = Depends(get_settings)):
     if _job_lock.locked():
         raise HTTPException(409, "a collection or scoring job is already running")
+    if s.scoring_backend == "llm" and not s.groq_api_key:
+        raise HTTPException(400, "GROQ_API_KEY is not set in backend/.env (.env.example is never loaded); "
+                                 "scoring would not run")
     bg.add_task(_locked, score_pending, db, s, 500, rescore)
     return {"ok": True, "message": "scoring started"}
 
@@ -247,15 +277,18 @@ LEAD_EXPORT_FIELDS = ["id", "decision", "relevance_score", "confidence", "lead_t
 @router.get("/leads/export/all")
 def export_leads(fmt: str = Query("csv", pattern="^(csv|json)$"),
                  decision: str = Query("qualified", pattern="^(qualified|uncertain|rejected|any)$"),
+                 window: Optional[str] = None, hours: Optional[float] = Query(None, gt=0),
+                 start: Optional[str] = None, end: Optional[str] = None,
                  db=Depends(get_db), s: Settings = Depends(get_settings)):
     """Leads with their classification. Every row passes the recency gate again
     at export time; anything that aged out is dropped."""
     flt: dict[str, Any] = {"score": {"$ne": None}}
     if decision != "any":
         flt["score.assessment.decision"] = decision
+    w = window_from(s, window, hours, start, end) if (window or hours or start) else None
     rows = []
     for d in db.leads.find(flt).sort("posted_at", -1):
-        rec = lead_recency(d, s)
+        rec = lead_recency(d, s, window=w)
         if not rec.valid:
             continue
         a = (d.get("score") or {}).get("assessment") or {}
@@ -283,10 +316,167 @@ def export_leads(fmt: str = Query("csv", pattern="^(csv|json)$"),
 
 @router.get("/llm/status")
 def llm_status(s: Settings = Depends(get_settings)):
+    """Configuration only (no API call). Use /api/llm/health for a real request."""
     llm = GroqLLM(s)
     return {"provider": "groq", "configured": llm.configured(), "model": s.groq_model,
             "scoring_model": llm.model_for("scoring"), "content_model": llm.model_for("content"),
-            "scoring_backend": s.scoring_backend}
+            "scoring_backend": s.scoring_backend, "batch_size": s.groq_batch_size,
+            "prefilter_enabled": s.prefilter_enabled, "daily_token_budget": s.groq_daily_token_budget,
+            "environment": env_diagnostics(s)}
+
+
+@router.post("/llm/health")
+def llm_health(db=Depends(get_db), s: Settings = Depends(get_settings)):
+    """Makes ONE real, minimal request to Groq and reports model, status, latency and tokens."""
+    tracker = UsageTracker(db)
+    out = GroqLLM(s, usage_sink=tracker.record, budget_used=tracker.tokens_today).health_check()
+    out["environment"] = env_diagnostics(s)
+    return jsonable(out)
+
+
+@router.get("/llm/usage")
+def llm_usage(days: int = Query(30, ge=1, le=365), db=Depends(get_db)):
+    from datetime import timedelta
+    return jsonable(usage_summary(db, datetime.now(timezone.utc) - timedelta(days=days)))
+
+
+# ---- lead sources (Agent-Reach + native) ---------------------------------------------
+
+@router.get("/lead-sources")
+def get_lead_sources(refresh: bool = False, s: Settings = Depends(get_settings)):
+    """Every source the dashboard may offer, with live Agent-Reach status. Single source of truth."""
+    return lead_sources(s, refresh=refresh)
+
+
+@router.post("/lead-sources/{source_id}/test")
+def test_lead_source(source_id: str, window: Optional[str] = None, hours: Optional[float] = Query(None, gt=0),
+                     start: Optional[str] = None, end: Optional[str] = None,
+                     s: Settings = Depends(get_settings)):
+    """Run ONE source live with a tiny query (nothing is stored, Groq is not called) and report
+    what came back and what the recency gate would do with each item."""
+    w = window_from(s, window, hours, start, end)
+    collectors, problems = build_collectors_checked(s, [source_id])
+    if problems:
+        raise HTTPException(409, f"{source_id}: {problems[source_id]}")
+    c = collectors[0]
+    c.window = w
+    o = dict(c.options)
+    if o.get("queries"):
+        o["queries"] = o["queries"][:1]
+    if o.get("nodes"):
+        o["nodes"] = o["nodes"][:1]
+    o["limit"] = min(int(o.get("limit", 5)), 5)
+    o["max_reads"] = min(int(o.get("max_reads", 3)), 3)
+    c.options = o
+    items, error = [], None
+    started = datetime.now(timezone.utc)
+    try:
+        for raw in c.collect():
+            rec = check_recency(raw.posted_at, w, date_source=raw.date_source or "unknown")
+            items.append({"title": (raw.title or "")[:120], "url": raw.url,
+                          "published_at": raw.posted_at, "date_source": raw.date_source,
+                          "recency": rec.reason})
+            if len(items) >= 5:
+                break
+    except Exception as exc:  # report, never crash the API
+        error = f"{type(exc).__name__}: {exc}"
+    return jsonable({"source": source_id, "ok": error is None, "error": error, "window": w.describe(),
+                     "elapsed_ms": int((datetime.now(timezone.utc) - started).total_seconds() * 1000),
+                     "items": items, "accepted": sum(1 for i in items if i["recency"] == "ok")})
+
+
+# ---- pipeline run: selected sources + time window -> collect -> Groq -> store -------------
+
+def _pipeline(db, s: Settings, run_id, sources: list[str], w: TimeWindow, score: bool) -> None:
+    now = lambda: datetime.now(timezone.utc)  # noqa: E731
+    try:
+        db.runs.update_one({"_id": run_id}, {"$set": {"stage": "collecting"}})
+        rep = run_collection(db, s, only=sources, window=w, run_id=run_id)
+        update: dict[str, Any] = {"collect_totals": rep.totals(),
+                                  "source_errors": {k: v.error for k, v in rep.sources.items() if v.error}}
+        if score:
+            db.runs.update_one({"_id": run_id}, {"$set": {"stage": "scoring", **update}})
+            try:
+                update["score_totals"] = score_pending(db, s, limit=1000, window=w, run_id=run_id)
+            except LLMError as exc:
+                update["score_error"] = f"{type(exc).__name__}: {exc}"
+        status = "completed_with_errors" if (update.get("score_error") or update["source_errors"]) else "completed"
+        db.runs.update_one({"_id": run_id}, {"$set": {**update, "status": status, "stage": "done",
+                                                     "finished_at": now()}})
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).exception("pipeline run failed")
+        db.runs.update_one({"_id": run_id}, {"$set": {"status": "failed", "stage": "done",
+                                                     "error": f"{type(exc).__name__}: {exc}",
+                                                     "finished_at": now()}})
+
+
+@router.post("/pipeline/run")
+def run_pipeline(body: PipelineRunIn, bg: BackgroundTasks, db=Depends(get_db), s: Settings = Depends(get_settings)):
+    """The dashboard's "Run collection": only the selected sources, only the selected window."""
+    w = window_from(s, body.window, body.hours, body.start, body.end)
+    known = {e["id"]: e for e in lead_sources(s)["sources"]}
+    unknown = [x for x in body.sources if x not in known]
+    if unknown:
+        raise HTTPException(400, f"unknown source(s): {', '.join(unknown)}")
+    if _job_lock.locked():
+        raise HTTPException(409, "a collection or scoring job is already running")
+    run_id = db.runs.insert_one({"kind": "pipeline", "status": "running", "stage": "queued",
+                                 "sources": body.sources, "window": w.to_dict(), "window_label": w.describe(),
+                                 "started_at": datetime.now(timezone.utc)}).inserted_id
+    bg.add_task(_locked, _pipeline, db, s, run_id, body.sources, w, body.score)
+    not_ready = {x: known[x]["status"] for x in body.sources if known[x]["status"] != "ready"}
+    return {"ok": True, "run_id": str(run_id), "window": w.describe(), "not_ready": not_ready}
+
+
+@router.get("/runs/{run_id}")
+def get_run(run_id: str, db=Depends(get_db)):
+    doc = db.runs.find_one({"_id": _oid(run_id)})
+    if not doc:
+        raise HTTPException(404, "run not found")
+    return jsonable(doc)
+
+
+# ---- lead deletion -------------------------------------------------------------------------
+
+DELETE_ALL_TOKEN = "DELETE_ALL_LEADS"
+
+
+@router.delete("/leads/{lead_id}")
+def delete_lead(lead_id: str, db=Depends(get_db), s: Settings = Depends(get_settings)):
+    """Permanently delete one lead and its label history; it will not be collected again."""
+    oid = _oid(lead_id)
+    lead = db.leads.find_one({"_id": oid})
+    if not lead:
+        raise HTTPException(404, "lead not found")
+    db.deleted_leads.update_one(
+        {"source_id_key": f"{lead['source']}\x00{lead['source_id']}"},
+        {"$set": {"source_id_key": f"{lead['source']}\x00{lead['source_id']}",
+                  "fingerprint": lead.get("fingerprint"), "deleted_at": datetime.now(timezone.utc)}},
+        upsert=True)
+    db.llm_cache.delete_one({"key": cache_key(GroqScorer(s), lead)})
+    audits = db.labels_audit.delete_many({"lead_id": oid}).deleted_count
+    res = db.leads.delete_one({"_id": oid})
+    if res.deleted_count != 1:
+        raise HTTPException(500, "lead could not be deleted")
+    return {"ok": True, "deleted": 1, "label_history_deleted": audits}
+
+
+@router.delete("/leads")
+def delete_all_leads(confirm: str = Query("", description=f"must be exactly {DELETE_ALL_TOKEN}"),
+                     db=Depends(get_db)):
+    """Permanently delete ALL leads and data derived from them (label history, collected raw
+    items, cached Groq classifications). Runs, usage statistics, suppression list, content and
+    publications are kept. Requires ?confirm=DELETE_ALL_LEADS."""
+    if confirm != DELETE_ALL_TOKEN:
+        raise HTTPException(400, f"refusing to delete all leads: pass confirm={DELETE_ALL_TOKEN}")
+    if _job_lock.locked():
+        raise HTTPException(409, "a collection or scoring job is running; try again when it finishes")
+    out = {"leads": db.leads.delete_many({}).deleted_count,
+           "label_history": db.labels_audit.delete_many({}).deleted_count,
+           "raw_items": db.raw_items.delete_many({}).deleted_count,
+           "cached_classifications": db.llm_cache.delete_many({}).deleted_count}
+    return {"ok": True, "deleted": out}
 
 
 # ---- content distribution -----------------------------------------------------------

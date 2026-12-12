@@ -9,14 +9,14 @@ from typing import Iterable, Optional
 
 from pymongo.errors import DuplicateKeyError
 
-from ..collectors import Collector, CollectorError, build_collectors
+from ..collectors import Collector, CollectorError, build_collectors_checked
 from ..config import Settings
 from ..models import Contact, Lead, LeadStatus, RawItem
 from . import suppression
 from .contacts import extract_emails, extract_websites
 from .dedup import NearDupIndex, fingerprint, simhash, to_signed64
 from .normalize import canonical_url, detect_remote, extract_keywords, guess_company
-from .recency import RecencyReason, check_recency
+from .recency import RecencyReason, TimeWindow, check_recency
 
 log = logging.getLogger(__name__)
 rejections = logging.getLogger("leadgen.rejections")  # one line per rejected item, with the reason
@@ -37,6 +37,7 @@ class SourceStats:
     future_dated: int = 0
     too_short: int = 0
     suppressed: int = 0
+    deleted_before: int = 0    # the user deleted this post earlier
     error: Optional[str] = None
 
 
@@ -75,15 +76,21 @@ def _reject(db, raw: RawItem, reason: str, now: datetime, detail: str = "") -> N
 
 def process_items(db, settings: Settings, items: Iterable[RawItem], stats: SourceStats,
                   index: NearDupIndex, now: Optional[datetime] = None,
-                  near_dedup: bool = True, **_ignored) -> None:
+                  near_dedup: bool = True, window: Optional[TimeWindow] = None, **_ignored) -> None:
     """Normalise, filter, de-duplicate and store. The recency gate runs here,
     before anything is stored or sent to the LLM; there is no "allow undated"
     escape hatch any more."""
     now = now or datetime.now(timezone.utc)
+    window = window or TimeWindow.last_days(settings.recency_days)
     for raw in items:
         stats.fetched += 1
         db.raw_items.insert_one({"source": raw.source, "source_id": raw.source_id,
                                  "fetched_at": now, "item": raw.model_dump(mode="json")})
+
+        # 0. the user deleted this exact post earlier: never bring it back
+        if db.deleted_leads.find_one({"source_id_key": f"{raw.source}\x00{raw.source_id}"}, {"_id": 1}):
+            stats.deleted_before += 1
+            continue
 
         # 1. same item seen on an earlier run
         existing = db.leads.find_one({"source": raw.source, "source_id": raw.source_id}, {"_id": 1})
@@ -94,9 +101,9 @@ def process_items(db, settings: Settings, items: Iterable[RawItem], stats: Sourc
 
         # 2. recency gate on the ORIGINAL publication date (UTC, trusted provenance only)
         # a collector that does not say where its date came from is not trusted
-        rec = check_recency(raw.posted_at, settings.recency_days, now, raw.date_source or "unknown")
+        rec = check_recency(raw.posted_at, window, now, raw.date_source or "unknown")
         if not rec.valid:
-            if rec.reason == RecencyReason.STALE:
+            if rec.reason in (RecencyReason.STALE, RecencyReason.AFTER_END):
                 stats.stale += 1
             elif rec.reason == RecencyReason.FUTURE:
                 stats.future_dated += 1
@@ -135,6 +142,9 @@ def process_items(db, settings: Settings, items: Iterable[RawItem], stats: Sourc
 
         # 5. exact duplicate (e.g. cross-posted to two subreddits)
         fp = fingerprint(title, text)
+        if db.deleted_leads.find_one({"fingerprint": fp}, {"_id": 1}):
+            stats.deleted_before += 1
+            continue
         dup = db.leads.find_one({"fingerprint": fp}, {"_id": 1})
         if dup:
             stats.dup_exact += 1
@@ -163,6 +173,7 @@ def process_items(db, settings: Settings, items: Iterable[RawItem], stats: Sourc
             company=guess_company(title, raw.source),
             posted_at=rec.published_at,
             date_source=raw.date_source,
+            collection_window=window.to_dict(),
             collected_at=now,
             last_seen_at=now,
             keywords=extract_keywords(full),
@@ -182,16 +193,27 @@ def process_items(db, settings: Settings, items: Iterable[RawItem], stats: Sourc
 
 
 def run_collection(db, settings: Settings, only: list[str] | None = None,
-                   collectors: list[Collector] | None = None) -> RunReport:
+                   collectors: list[Collector] | None = None, window: Optional[TimeWindow] = None,
+                   run_id=None) -> RunReport:
+    """Collect from the selected sources (`only`; None = sources enabled in sources.yaml)
+    within `window` (None = last RECENCY_DAYS). Every source is attempted on its own:
+    an unknown, blocked or failing source is reported, never fatal for the others."""
+    window = window or TimeWindow.last_days(settings.recency_days)
     report = RunReport(started_at=datetime.now(timezone.utc))
-    index = NearDupIndex.from_db(db, report.started_at - timedelta(days=settings.recency_days * 2))
-    for c in collectors if collectors is not None else build_collectors(settings, only):
+    index = NearDupIndex.from_db(db, report.started_at - timedelta(days=max(settings.recency_days, 30) * 2))
+    if collectors is None:
+        collectors, problems = build_collectors_checked(settings, only)
+        for name, problem in problems.items():
+            report.sources.setdefault(name, SourceStats()).error = problem
+            log.warning("source %s not collected: %s", name, problem)
+    for c in collectors:
         stats = report.sources.setdefault(c.name, SourceStats())
+        c.window = window
         try:
             if "allow_undated" in c.options:
                 log.warning("source %s: option allow_undated is no longer supported; undated "
                             "items are always rejected", c.name)
-            process_items(db, settings, c.collect(), stats, index,
+            process_items(db, settings, c.collect(), stats, index, window=window,
                           near_dedup=bool(c.options.get("near_dedup", True)))
         except CollectorError as exc:
             stats.error = str(exc)
@@ -200,6 +222,11 @@ def run_collection(db, settings: Settings, only: list[str] | None = None,
             stats.error = f"{type(exc).__name__}: {exc}"
             log.exception("source %s crashed", c.name)
     report.finished_at = datetime.now(timezone.utc)
-    log.info("collection totals: %s", report.totals())
-    db.runs.insert_one(report.to_doc())
+    log.info("collection totals (%s): %s", window.describe(), report.totals())
+    doc = {**report.to_doc(), "window": window.to_dict(), "window_label": window.describe(),
+           "selected_sources": only}
+    if run_id is not None:
+        db.runs.update_one({"_id": run_id}, {"$set": {"collect": doc}})
+    else:
+        db.runs.insert_one(doc)
     return report

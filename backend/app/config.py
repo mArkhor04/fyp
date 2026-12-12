@@ -55,8 +55,15 @@ class Settings(BaseSettings):
     groq_temperature: float = 0.0
     groq_max_tokens: int = 1200
     groq_min_interval_seconds: float = 0.0     # client-side spacing between calls (free-tier RPM)
+    groq_max_concurrency: int = 1              # Groq calls in flight at once, process-wide
+    groq_reasoning_effort: str = "low"         # gpt-oss models only: low|medium|high (fewer hidden tokens)
+    groq_daily_token_budget: int = 0           # stop calling Groq after this many tokens per UTC day (0 = off)
+    groq_batch_size: int = 5                   # leads per classification request (1 = one request per lead)
+    groq_batch_max_input_tokens: int = 6000    # keep each batched prompt under this (estimated)
+    groq_max_post_chars: int = 2500            # post text sent to Groq is cut to this many characters
 
-    scoring_backend: str = "auto"   # auto (Groq if key set, else heuristic) | llm | heuristic
+    scoring_backend: str = "llm"    # llm (Groq; error if no key) | heuristic | auto (Groq if key, else heuristic - logged)
+    prefilter_enabled: bool = True  # reject obvious job seekers / non-hiring posts before Groq
     qualify_threshold: float = 0.6  # weighted score >= 60/100 (and evidence verified) => "qualified"
     uncertain_threshold: float = 0.4  # 40..59, or ambiguous intent => "uncertain"
     min_confidence: float = 0.6       # LLM confidence below this => "uncertain", never "qualified"
@@ -106,3 +113,39 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+def env_diagnostics(settings: Settings | None = None) -> dict:
+    """Where configuration comes from - never returns secret values.
+
+    Settings are read from (highest priority first) process environment variables,
+    then backend/.env. backend/.env.example is a template and is NEVER loaded."""
+    import os
+    import re
+
+    s = settings or get_settings()
+    env_file = BACKEND_DIR / ".env"
+    example = BACKEND_DIR / ".env.example"
+    out = {
+        "env_file": str(env_file),
+        "env_file_exists": env_file.is_file(),
+        "groq_key_loaded": bool(s.groq_api_key),
+        "groq_key_from_process_env": bool(os.environ.get("GROQ_API_KEY")),
+        "groq_key_looks_valid": bool(re.fullmatch(r"gsk_[A-Za-z0-9]{20,}", s.groq_api_key or "")),
+        "groq_model": s.groq_model,
+        "scoring_backend": s.scoring_backend,
+        "warnings": [],
+    }
+    if example.is_file():
+        txt = example.read_text(encoding="utf-8", errors="ignore")
+        if re.search(r"^\s*GROQ_API_KEY\s*=\s*gsk_[A-Za-z0-9]{10,}", txt, re.M):
+            out["warnings"].append(
+                "A real-looking GROQ_API_KEY is in backend/.env.example. That file is only a template and is "
+                "never loaded (and may get committed). Move the key to backend/.env and blank it in .env.example.")
+    if not out["env_file_exists"]:
+        out["warnings"].append(f"{env_file} does not exist: copy .env.example to .env and fill it in.")
+    if not out["groq_key_loaded"]:
+        out["warnings"].append("GROQ_API_KEY is empty, so Groq is never called.")
+    elif not out["groq_key_looks_valid"]:
+        out["warnings"].append("GROQ_API_KEY does not look like a Groq key (gsk_...); check for quotes or spaces.")
+    return out

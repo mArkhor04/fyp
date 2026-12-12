@@ -39,6 +39,8 @@ def groq_settings(settings):
     settings.groq_api_key = "gsk_test"
     settings.groq_model = "openai/gpt-oss-120b"
     settings.scoring_backend = "auto"
+    settings.groq_batch_size = 1      # these tests mock one answer per post; batching is tested below
+    settings.groq_reasoning_effort = ""
     return settings
 
 
@@ -78,6 +80,8 @@ def test_groq_error_mapping(groq_settings):
     route.mock(return_value=groq_reply(None, 429))
     with pytest.raises(LLMRateLimited):
         llm(groq_settings).chat_json("JSON", "x")
+    from app.llm.groq_client import _Gate
+    _Gate.wait_until = 0.0   # the 429 above made the client wait for the reset; skip that here
     route.mock(return_value=groq_reply(None, 401))
     with pytest.raises(LLMAuthError):
         llm(groq_settings).chat_json("JSON", "x")
@@ -111,7 +115,9 @@ def test_score_pending_with_groq(db, groq_settings):
     ])
     db.leads.insert_many([lead_doc(GOOD, "g"), lead_doc(BAD, "b")])
     res = score_pending(db, groq_settings, llm=GroqScorer(groq_settings, llm(groq_settings)))
-    assert res["llm"] == 2 and res["qualified"] == 1 and res["rejected"] == 1
+    # the [For Hire] post is rejected by the deterministic pre-filter: Groq is called once
+    assert res["llm"] == 1 and res["prefiltered"] == 1 and res["qualified"] == 1 and res["rejected"] == 1
+    assert route.call_count == 1
     good = db.leads.find_one({"source_id": "g"})
     a = good["score"]["assessment"]
     assert good["status"] == "qualified" and good["score"]["backend"] == "llm:groq:openai/gpt-oss-120b"

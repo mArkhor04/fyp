@@ -22,13 +22,24 @@ export const api = {
   label: (id, relevant, reviewer, note = "") =>
     req(`/api/leads/${id}/label`, { method: "POST", body: JSON.stringify({ relevant, reviewer, note }) }),
   clearLabel: (id) => req(`/api/leads/${id}/label`, { method: "DELETE" }),
+  deleteLead: (id) => req(`/api/leads/${id}`, { method: "DELETE" }),
+  deleteAllLeads: () => req(`/api/leads?confirm=DELETE_ALL_LEADS`, { method: "DELETE" }),
+  leadSources: (refresh = false) => req(`/api/lead-sources${refresh ? "?refresh=true" : ""}`),
+  testSource: (id, windowParams) =>
+    req(`/api/lead-sources/${encodeURIComponent(id)}/test?${new URLSearchParams(clean(windowParams))}`, { method: "POST" }),
+  runPipeline: (sources, windowParams) =>
+    req("/api/pipeline/run", { method: "POST", body: JSON.stringify({ sources, ...windowParams }) }),
+  run: (id) => req(`/api/runs/${id}`),
+  llmHealth: () => req("/api/llm/health", { method: "POST" }),
+  llmUsage: (days = 30) => req(`/api/llm/usage?days=${days}`),
   collect: () => req("/api/collect", { method: "POST" }),
   score: (rescore = false) => req(`/api/score?rescore=${rescore}`, { method: "POST" }),
   runs: () => req("/api/runs"),
   sources: () => req("/api/sources"),
   suppress: (value, reason) => req("/api/suppression", { method: "POST", body: JSON.stringify({ value, reason }) }),
   exportUrl: `${BASE}/api/labels/export?fmt=csv`,
-  leadsExportUrl: `${BASE}/api/leads/export/all?fmt=csv`,
+  leadsExportUrl: (windowParams) =>
+    `${BASE}/api/leads/export/all?${new URLSearchParams({ fmt: "csv", ...clean(windowParams || {}) })}`,
   llmStatus: () => req("/api/llm/status"),
   platforms: () => req("/api/publishing/platforms"),
   contents: () => req("/api/content"),

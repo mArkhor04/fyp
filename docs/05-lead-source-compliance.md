@@ -55,3 +55,17 @@ Based on the project README ("Supported Platforms" and "Security" sections) and 
 | Freelancer.com | none used | n/a | **No, manual** | Official API exists (approved apps), but bid/message endpoints would be automated outreach; out of scope |
 
 No platform is scraped, no browser session is automated, and no message or bid is sent automatically.
+
+
+## Agent-Reach routes (updated 2026-12-12, Agent-Reach v1.6.1)
+
+| Source id | Agent-Reach command | Contacts the platform? | Login / browser | Status |
+|---|---|---|---|---|
+| `ar_web_dev_partner` | `web search` + `web read` | Exa (search), Jina Reader (reads the result page) | none | Enabled |
+| `ar_v2ex_outsourcing` | `v2ex node outsourcing` | V2EX public JSON API | none | Enabled |
+| `ar_twitter_public` | `twitter search --backend public-web` | No: Exa index only | none (opencli backend blocked) | Enabled; often empty |
+| `ar_reddit_public` | `reddit search --backend public-web` | No: Exa index only | none (opencli backend blocked) | Off by default: index dates only -> rejected |
+| `ar_facebook_public` | `facebook search --backend public-web` | No: Exa index only | none (opencli backend blocked) | Off by default: index dates only -> rejected |
+| linkedin, instagram, xiaohongshu, boss | — | — | browser session | **Blocked in code** |
+
+The old `ar_reddit_hiring` (web search filtered to reddit URLs) is replaced by `ar_reddit_public`. The gate in `app/collectors/agent_reach.py` checks channel, action **and backend**.

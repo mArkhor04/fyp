@@ -17,6 +17,10 @@ Progress report: `docs/06-progress-report-nov-2026.md`.
 
 **Dec 2026 update** (Groq LLM, intent-based lead scoring, strict recency, content distribution to X / Facebook / Google / freelance platforms): see `docs/07-groq-scoring-recency-publishing.md` for the problems fixed, configuration and test results.
 
+**Dec 2026 (2)**: Agent-Reach as the primary discovery engine, source picker and time filter in the dashboard, Groq health check and usage statistics, batching/caching, lead deletion. **Why Groq showed no usage, the Agent-Reach platform/credential guide and test results: `docs/08-agent-reach-groq-integration.md`.**
+
+> **Groq key goes in `backend/.env`, not `.env.example`.** The backend never reads `.env.example`.
+
 ## Layout
 ```
 backend/
@@ -31,7 +35,7 @@ backend/
     api/routes.py REST API · scheduler.py · demo.py · main.py
   config/sources.yaml   which sources run
   scripts/        run_once, audit_leads, eval_scoring, classify_text, facebook_token
-  tests/          153 offline tests (pytest + mongomock + respx)
+  tests/          210 offline tests (pytest + mongomock + respx)
 frontend/         React (Vite) review dashboard
 docs/             SRS, literature review, design, data policy, compliance register, progress report
 docker-compose.yml  MongoDB (the LLM is the hosted Groq API)
@@ -47,12 +51,12 @@ USE_MONGOMOCK=true DEMO_SEED=true SCHEDULER_ENABLED=false uvicorn app.main:app -
 # second terminal
 cd frontend && npm install && npm run dev      # http://localhost:5173
 ```
-This loads 16 fictional posts: 12 are stored, and the 4 filtered out are a cross-post, an edited repost, a stale post and an undated post. All 12 are scored with the heuristic fallback (no Groq key needed): 9 are qualified, and 3 are rejected with score 0 (one `[For Hire]` job seeker and two full-time employee job ads). Windows PowerShell: `$env:USE_MONGOMOCK="true"; $env:DEMO_SEED="true"; $env:SCHEDULER_ENABLED="false"; uvicorn app.main:app --port 8000`
+This loads 16 fictional posts: 12 are stored, and the 4 filtered out are a cross-post, an edited repost, a stale post and an undated post. With a Groq key in `backend/.env` they are analysed by Groq; without one the demo (only the demo) scores them with the rule-based heuristic and logs that it did. Windows PowerShell: `$env:USE_MONGOMOCK="true"; $env:DEMO_SEED="true"; $env:SCHEDULER_ENABLED="false"; uvicorn app.main:app --port 8000`
 
 ### 2. Real mode
 ```bash
 docker compose up -d                                  # MongoDB on localhost
-cd backend && cp .env.example .env                    # add GROQ_API_KEY (+ GROQ_MODEL), Reddit app id/secret, optional GitHub token
+cd backend && cp .env.example .env                    # put GROQ_API_KEY in .env (+ GROQ_MODEL), optional Reddit/GitHub keys
 uvicorn app.main:app --port 8000                      # scheduler collects every 3 h, scores every 30 min
 python -m scripts.run_once                            # or: collect + score right now
 ```
@@ -88,5 +92,5 @@ Only the `web` and `github` channels pass the compliance gate (`app/collectors/a
 
 ## Tests
 ```bash
-cd backend && python -m pytest -q      # 153 passed
+cd backend && python -m pytest -q      # 210 passed
 ```

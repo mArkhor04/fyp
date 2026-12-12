@@ -151,8 +151,10 @@ def test_prompt_injection_in_post_cannot_force_qualification():
 def test_no_hiring_intent_means_zero_regardless_of_relevance():
     a = fin({**GOOD, "intent": "discussion", "lead_type": "not_a_lead"})
     assert a.relevance_score == 0 and a.decision == "rejected"
+    # ambiguous intent with no hiring-intent points: score 0 (relevance cannot compensate),
+    # decision "uncertain" (ambiguous posts go to review, they are not silently discarded)
     b = fin({**GOOD, "intent": "unclear", "criteria": {**GOOD["criteria"], "hiring_intent": 0}})
-    assert b.relevance_score == 0 and b.decision == "rejected"
+    assert b.relevance_score == 0 and b.decision == "uncertain" and not b.is_potential_client
 
 
 def test_non_technical_request_is_zero():
@@ -196,3 +198,31 @@ def test_evidence_matching_tolerates_whitespace_quotes_and_ellipsis():
 
 def test_coerce_criteria_defaults():
     assert coerce_criteria(None) == {k: 0 for k in CRITERIA_MAX}
+
+
+@pytest.mark.parametrize("evidence,text,tentative", [
+    ("could maybe help with the backend of a side project", "", True),
+    ("We are thinking about hiring a dev to build a CRM.", "", True),
+    ("We need a Flutter developer to build our delivery app.", "Budget maybe around $5k.", False),
+    ("Need a dev for our shop.", "Might take 2 months.", False),
+    ("We need a website built.", "Not sure yet if we will build it ourselves.", True),
+])
+def test_tentative_intent_only_downgrades(evidence, text, tentative):
+    lead = {"title": "", "text": f"{evidence} {text}"}
+    a = fin({**GOOD, "hiring_evidence": evidence}, lead=lead)
+    assert (a.decision == "uncertain") is tentative
+    assert a.decision != "rejected"  # hedging never rejects a real request outright
+
+
+def test_ambiguous_post_with_all_zero_points_is_uncertain_not_rejected():
+    """Live Groq answer (2026-12-12) for a hedged post: intent unclear, every criterion 0."""
+    lead = {"title": "", "text": "I'm a React developer and I'm also looking for someone who could maybe help "
+                                 "with the backend of a side project, not sure yet if I'll do it myself."}
+    raw = {"intent": "unclear", "lead_type": "unclear", "is_technical_request": True,
+           "technical_category": "Web Development", "confidence": 0.45,
+           "criteria": {k: 0 for k in CRITERIA_MAX}, "hiring_evidence": ""}
+    a = fin(raw, lead=lead)
+    assert a.decision == "uncertain" and not a.is_potential_client
+    # ...while a clearly non-technical or non-hiring post with zero points is still rejected
+    assert fin({**raw, "intent": "discussion", "lead_type": "not_a_lead"}, lead=lead).decision == "rejected"
+    assert fin({**raw, "is_technical_request": False}, lead=lead).decision == "rejected"

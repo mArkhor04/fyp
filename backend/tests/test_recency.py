@@ -156,7 +156,12 @@ def test_lead_that_ages_out_is_expired_and_never_sent_to_llm(db, settings):
         def available(self):
             return True
 
-        def score(self, lead, rec):
+        backend = "llm:test"
+
+        def batches(self, leads):
+            return [leads] if leads else []
+
+        def classify_batch(self, leads):
             raise AssertionError("expired lead must not reach the LLM")
 
     settings.scoring_backend = "llm"

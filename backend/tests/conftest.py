@@ -47,6 +47,10 @@ def _no_real_services(monkeypatch):
     monkeypatch.setenv("PUBLISH_DRY_RUN", "true")
     get_settings.cache_clear()
     get_db.cache_clear()
+    from app.collectors import catalog
+    from app.llm.groq_client import _Gate
+    _Gate.wait_until = _Gate.last_call = 0.0
+    catalog._CACHE.clear()
     yield
     get_settings.cache_clear()
     get_db.cache_clear()

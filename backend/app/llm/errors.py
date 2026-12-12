@@ -19,6 +19,16 @@ class LLMNotConfigured(LLMError):
     """GROQ_API_KEY (or the model name) is missing."""
 
 
+class LLMModelNotFound(LLMNotConfigured):
+    """GROQ_MODEL names a model that does not exist / was decommissioned / is not enabled."""
+
+
+class LLMQuotaExceeded(LLMError):
+    """Account quota / spend limit / GROQ_DAILY_TOKEN_BUDGET reached. Pause, do not retry now."""
+
+    transient = True
+
+
 class LLMAuthError(LLMError):
     """The API key was rejected (401/403)."""
 

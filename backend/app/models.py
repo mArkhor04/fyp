@@ -75,6 +75,9 @@ class Lead(BaseModel):
     company: Optional[str] = None
     posted_at: Optional[datetime] = None
     date_source: Optional[str] = None
+    # time window the lead was collected under ({"max_age_hours": 24} or {"start","end"});
+    # the scoring gate and the expiry sweep re-check the lead against it
+    collection_window: Optional[dict[str, Any]] = None
     collected_at: datetime = Field(default_factory=utcnow)
     last_seen_at: datetime = Field(default_factory=utcnow)
     seen_count: int = 1
@@ -125,3 +128,12 @@ class PublishIn(BaseModel):
 class ManualCompleteIn(BaseModel):
     external_url: str
     note: str = ""
+
+
+class PipelineRunIn(BaseModel):
+    sources: list[str] = Field(min_length=1)           # source ids from GET /api/lead-sources
+    window: Optional[str] = None                        # preset: 1h 6h 12h 24h 3d 7d 14d 30d
+    hours: Optional[float] = Field(None, gt=0)          # or any number of hours
+    start: Optional[str] = None                         # or a custom range (ISO-8601, with time zone)
+    end: Optional[str] = None
+    score: bool = True                                  # analyse new leads with Groq right after collecting
