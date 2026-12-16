@@ -77,11 +77,20 @@ How the backend uses it:
 |---|---|---|
 | `ar_reddit_hiring` source (**disabled**) | `web search` + `web read` | Reddit blocks the reader, so only search-index dates are available, and those are no longer accepted. Use `reddit_hiring` (official API) |
 | `ar_web_dev_partner` source | `web search` + `web read` | Companies, RFPs and nonprofits asking for a development partner |
+| `ar_twitter_live` source | `twitter search --backend opencli` | Live X posts using an account connected from the dashboard |
+| `ar_linkedin_posts` source | `web search "site:linkedin.com/posts/ …"` | Public LinkedIn posts with a dated activity ID |
 | Enrichment agent (runs after every scoring run) | `web read` | Reads a qualified lead's own /contact page for its published email |
 
 Hacker News and GitHub *issues* stay native, because Agent-Reach has no HN channel and its `github search` only searches repositories. The dashboard marks Agent-Reach leads with a purple **Agent-Reach** badge, and **Sources & compliance** shows whether the tool was found.
 
-Only the `web` and `github` channels pass the compliance gate (`app/collectors/agent_reach.py`). The login-based channels (LinkedIn, Agent-Reach's browser-based reddit channel, X, Facebook, Instagram, …) are refused in code. See `docs/05-lead-source-compliance.md`.
+#### Collect projects from X and LinkedIn
+
+1. Start the API using the Python environment that has Agent-Reach installed. For X sign-in, run it on your desktop and open the dashboard at `http://localhost:5173`.
+2. Open **Sources & compliance → Sign in to X**. The first click sets up the Agent-Reach X channel and opens its browser. Sign in on X and finish any verification there. Your X credentials stay in the Agent-Reach browser.
+3. In **Lead review → Sources**, click **Re-check**, then **Test** next to **X / Twitter (Agent-Reach live search)**. Select the live source and click **Run collection**. The separate X public search depends on the index and can return no usable posts.
+4. In the same picker, select **LinkedIn public posts (Agent-Reach)**. Test it with a 30-day window to allow for indexing delay, then run collection. LinkedIn public posts require no credentials. Agent-Reach's dedicated LinkedIn channel only searches job listings.
+
+Groq scores scoped software projects and outsourced technical contracts. Employment and staffing vacancies score zero. To apply the updated prompt to existing active leads, the API supports `POST /api/score?rescore=true` for up to 500 leads per run.
 
 ## Labelling workflow (for the team, Nov–Jan)
 1. Enter your name in the top bar → **Lead review** → filter "Needs label".
@@ -92,5 +101,5 @@ Only the `web` and `github` channels pass the compliance gate (`app/collectors/a
 
 ## Tests
 ```bash
-cd backend && python -m pytest -q      # 210 passed
+cd backend && python -m pytest -q
 ```

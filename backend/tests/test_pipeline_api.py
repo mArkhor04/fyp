@@ -11,7 +11,7 @@ import respx
 from fastapi.testclient import TestClient
 
 from app.collectors import KINDS, build_collectors_checked
-from app.collectors.agent_reach import (AgentReachCollector, PolicyViolation, check_policy,
+from app.collectors.agent_reach import (AgentReachClient, AgentReachCollector, PolicyViolation, check_policy,
                                         twitter_snowflake_time)
 from app.collectors.base import Collector
 from app.llm import GroqLLM, LLMModelNotFound, LLMNotConfigured
@@ -100,6 +100,7 @@ def test_twitter_snowflake_decodes_creation_time():
 @pytest.mark.parametrize("channel,action,backend,ok", [
     ("reddit", "search", "public-web", True), ("reddit", "search", None, False),
     ("reddit", "subreddit", None, False), ("twitter", "search", "public-web", True),
+    ("twitter", "search", "opencli", True), ("twitter", "search", None, False),
     ("twitter", "tweets", "public-web", False), ("facebook", "search", "opencli", False),
     ("linkedin", "jobs", "public-web", False), ("v2ex", "node", None, True),
     ("web", "search", None, True), ("web", "search", "public-web", False), ("youtube", "search", None, False),
@@ -131,6 +132,39 @@ def test_twitter_public_route_passes_backend_and_decodes_dates(settings, monkeyp
                                            "queries": ["need a dev"]}, settings).collect())
     assert "--backend" in calls[0] and calls[0][calls[0].index("--backend") + 1] == "public-web"
     assert items[0].date_source == "platform_id" and items[0].posted_at.year == 2024  # id, not index date
+
+
+def test_twitter_live_search_uses_opencli_and_selected_dates(settings, monkeypatch):
+    url = "https://x.com/i/web/status/1585341984679469056"
+    q = "need a dev since:2022-10-26 until:2022-10-27"
+    calls = fake_cli(monkeypatch, {("twitter", "search", q): {"ok": True, "backend": "opencli", "items": [
+        {"url": url, "text": CLIENT}, {"url": "https://x.com/founder", "text": CLIENT}]}})
+    window = TimeWindow.between("2022-10-26T00:00Z", "2022-10-26T23:59Z")
+    collector = AgentReachCollector("live", {"channel": "twitter", "backend": "opencli",
+                                             "queries": ["need a dev"]}, settings)
+    collector.window = window
+    items = list(collector.collect())
+    assert calls[0][calls[0].index("--backend") + 1] == "opencli"
+    assert [(i.url, i.date_source) for i in items] == [(url, "platform_id")]
+    assert check_recency(items[0].posted_at, window, date_source=items[0].date_source).valid
+
+
+def test_linkedin_uses_indexed_activity_posts_never_job_listings(settings, monkeypatch):
+    post = "https://pk.linkedin.com/posts/test_project-activity-7528808867112333312-rwu8?trk=search"
+    job = "https://www.linkedin.com/jobs/view/4234567890"
+    impostor = post.replace("pk.linkedin.com", "linkedin.com.example.org")
+    q = "site:linkedin.com/posts/ need a dev in published posts since 2026-11-14"
+    calls = fake_cli(monkeypatch, {("web", "search", q): {"ok": True, "backend": "exa", "items": [
+        {"url": url, "text": CLIENT, "published_at": "2026-12-11T00:00:00Z"}
+        for url in [job, impostor, post]
+    ]}})
+    collector = AgentReachCollector("linkedin", {"linkedin_posts": True, "read_full": True,
+                                                "queries": ["need a dev"]}, settings)
+    collector.window = TimeWindow.between("2026-11-14T00:00Z", "2026-12-01T00:00Z", now=NOW)
+    items = list(collector.collect())
+    assert len(calls) == len(items) == 1
+    assert items[0].url == post and items[0].date_source == "platform_id"
+    assert items[0].posted_at == datetime(2026, 11, 18, 13, 18, 32, 424000, tzinfo=UTC)
 
 
 def test_reddit_public_route_never_trusts_index_date_or_reads_reddit(settings, monkeypatch):
@@ -235,6 +269,19 @@ def api(db, fake_sources):
     with TestClient(app) as c:
         yield c
     app.dependency_overrides.clear()
+
+
+def test_x_signin_accepts_local_dashboard_and_rejects_cross_origin(api, monkeypatch):
+    calls = []
+    monkeypatch.setattr(AgentReachClient, "open_x_login", lambda self: calls.append("opened"))
+    path = "/api/lead-sources/x/login"
+    assert api.post(path, headers={"Origin": "https://example.org"}).status_code == 403
+    with TestClient(api.app, base_url="http://localhost:5173", client=("127.0.0.1", 40000)) as local:
+        assert local.post(path).status_code == 403
+        assert local.post(path, headers={"Origin": "https://example.org"}).status_code == 403
+        response = local.post(path, headers={"Origin": "http://localhost:5173"})
+    assert response.json() == {"opened": True}
+    assert calls == ["opened"]
 
 
 def test_pipeline_runs_only_selected_sources_with_window(api, db):

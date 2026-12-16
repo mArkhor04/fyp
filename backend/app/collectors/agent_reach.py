@@ -19,13 +19,11 @@ Sources with no Agent-Reach equivalent stay native: Hacker News (Agent-Reach
 has no HN channel) and GitHub *issues* (Agent-Reach `github search` only
 searches repositories).
 
-COMPLIANCE GATE
----------------
-Several Agent-Reach channels work by driving a browser that re-uses the
-user's logged-in session (OpenCLI / CloakBrowser). That is NOT a documented
-API, and some of those platforms prohibit automated access in their terms.
-The proposal (Section 4, Stage 1) limits collection to documented APIs or
-explicitly permitted sources, and names LinkedIn as out of scope. So:
+SOURCE POLICY
+-------------
+X search can use either the public index or an account the user connects in
+Agent-Reach's browser. LinkedIn discovery uses the web search index because
+its dedicated channel is for job listings.
 
   * ALLOWED_CHANNELS  - may be enabled in sources.yaml
   * BLOCKED_CHANNELS  - refused in code, cannot be enabled from config
@@ -43,7 +41,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Iterable, Optional
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from ..models import RawItem
 from ..pipeline.recency import parse_publication_date
@@ -67,14 +65,14 @@ ALLOWED_CHANNELS: dict[str, dict[str, Any]] = {
     "reddit": {"actions": {"search"}, "backend": "public-web",
                "why": "search-index results for reddit.com/r/ only; the opencli browser backend is blocked"},
     "twitter": {"actions": {"search"}, "backend": "public-web",
-                "why": "search-index results for x.com only; the opencli browser backend is blocked"},
+                "alternate_backends": {"opencli"},
+                "why": "public index search or live search in the user-connected Agent-Reach browser"},
     "facebook": {"actions": {"search"}, "backend": "public-web",
                  "why": "search-index results for facebook.com only; the opencli browser backend is blocked"},
 }
 
 BLOCKED_CHANNELS: dict[str, str] = {
-    "linkedin": "Out of scope in the project proposal; LinkedIn's User Agreement prohibits scraping "
-                "and automation (public-web route reads LinkedIn pages through a third party)",
+    "linkedin": "The dedicated channel searches job listings. Public posts use Agent-Reach web search.",
     "instagram": "Browser-session automation (opencli); its search finds users, not posts",
     "xiaohongshu": "Browser-session automation (opencli); not a target market",
     "boss": "Browser-session automation; a job-seeker recruiting platform, not a client market",
@@ -93,9 +91,9 @@ def check_policy(channel: str, action: str, backend: Optional[str] = None) -> No
         raise PolicyViolation(f"Agent-Reach channel '{channel}' has not been reviewed for compliance")
     if action not in rule["actions"]:
         raise PolicyViolation(f"Agent-Reach action '{channel} {action}' is not allowed")
-    if rule["backend"] is not None and backend != rule["backend"]:
+    if rule["backend"] is not None and backend not in {rule["backend"], *rule.get("alternate_backends", ())}:
         raise PolicyViolation(f"Agent-Reach '{channel} {action}' is only allowed with --backend "
-                              f"{rule['backend']} ({rule['why']})")
+                              f"set explicitly ({rule['why']})")
     if rule["backend"] is None and backend not in (None,):
         raise PolicyViolation(f"Agent-Reach '{channel}': backend override '{backend}' is not allowed")
 
@@ -151,6 +149,10 @@ class AgentReachClient:
             raise PolicyViolation(f"agent-reach {argv[0]} is not a metadata command")
         return self._run(list(argv), what=argv[0], timeout_flag=False)
 
+    def open_x_login(self) -> None:
+        """Open X's own sign-in page in the dedicated Agent-Reach browser."""
+        self._run(["login", "twitter"], what="X sign-in", timeout_flag=False)
+
     def _run(self, args: list[str], limit: Optional[int] = None, backend: Optional[str] = None,
              what: str = "", timeout_flag: bool = True) -> dict:
         exe = self.path() if self._runner is subprocess.run else self.binary
@@ -190,10 +192,8 @@ class AgentReachClient:
         return envelope
 
 
-# Marketplaces / job boards / talent agencies: their pages advertise *developers
-# for hire*, they are not client leads, and several are out of scope in the
-# proposal (Upwork, Fiverr, LinkedIn). Always dropped; extend per source with
-# the `exclude_hosts` option.
+# Exclude marketplaces and job boards from general web discovery. The
+# dedicated LinkedIn post source only accepts dated activity URLs.
 DEFAULT_EXCLUDE_HOSTS = {
     "upwork.com", "fiverr.com", "freelancer.com", "toptal.com", "guru.com", "peopleperhour.com",
     "linkedin.com", "indeed.com", "glassdoor.com", "clutch.co", "goodfirms.co", "designrush.com",
@@ -203,9 +203,10 @@ DEFAULT_EXCLUDE_HOSTS = {
 }
 
 
-def _excluded(url: str, extra: set[str]) -> bool:
+def _excluded(url: str, extra: set[str], *, linkedin_posts: bool = False) -> bool:
     host = _host(url)
-    return any(host == h or host.endswith("." + h) for h in DEFAULT_EXCLUDE_HOSTS | extra)
+    defaults = DEFAULT_EXCLUDE_HOSTS - {"linkedin.com"} if linkedin_posts else DEFAULT_EXCLUDE_HOSTS
+    return any(host == h or host.endswith("." + h) for h in defaults | extra)
 
 
 # Agent-Reach can return a site's block / login wall as a successful read
@@ -226,22 +227,41 @@ def _host(url: str) -> str:
 
 # X/Twitter post ids are "snowflakes": the top bits are milliseconds since the
 # Twitter epoch, so a status URL carries its own exact creation time.
-_TWITTER_STATUS_RE = re.compile(r"^https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/[^/]+/status(?:es)?/(\d{15,20})")
+_TWITTER_STATUS_RE = re.compile(
+    r"/(?:[^/]+|i/web)/status(?:es)?/(\d{15,20})(?:/|$)"
+)
 _TWITTER_EPOCH_MS = 1288834974657
+_LINKEDIN_ACTIVITY_RE = re.compile(
+    r"(?:/posts/[^/]+-activity-(\d{19})(?:-[^/]+)?|/feed/update/urn:li:activity:(\d{19}))/?"
+)
 
 
 def twitter_snowflake_time(url: str) -> Optional[datetime]:
-    m = _TWITTER_STATUS_RE.match(url or "")
-    if not m:
+    parts = urlsplit(url or "")
+    host = parts.hostname or ""
+    if parts.scheme not in ("http", "https") or host.removeprefix("www.").removeprefix("mobile.") not in {
+        "x.com", "twitter.com",
+    }:
         return None
-    ms = (int(m.group(1)) >> 22) + _TWITTER_EPOCH_MS
+    match = _TWITTER_STATUS_RE.match(parts.path)
+    return _snowflake_time(match.group(1), _TWITTER_EPOCH_MS) if match else None
+
+
+def linkedin_activity_time(url: str) -> Optional[datetime]:
+    parts = urlsplit(url or "")
+    host = parts.hostname or ""
+    if parts.scheme not in ("http", "https") or not (host == "linkedin.com" or host.endswith(".linkedin.com")):
+        return None
+    match = _LINKEDIN_ACTIVITY_RE.fullmatch(unquote(parts.path))
+    return _snowflake_time(match.group(1) or match.group(2)) if match else None
+
+
+def _snowflake_time(post_id: str, epoch_ms: int = 0) -> Optional[datetime]:
+    ms = (int(post_id) >> 22) + epoch_ms
     try:
         return datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
     except (OverflowError, OSError, ValueError):
         return None
-
-
-PLATFORM_CHANNELS = {"reddit", "twitter", "facebook"}  # never page-read: no fetching from the platform
 
 
 class AgentReachCollector(Collector):
@@ -249,20 +269,19 @@ class AgentReachCollector(Collector):
 
     sources.yaml options
     --------------------
-    channel / action     web search (default) | reddit/twitter/facebook search (public-web
-                         backend only) | v2ex node
-    backend              must match the policy (public-web for reddit/twitter/facebook)
+    channel / action     web search (default) | reddit/twitter/facebook search | v2ex node
+    backend              public-web for reddit/facebook, public-web or opencli for twitter
+    linkedin_posts       restrict web search to public LinkedIn posts with an activity ID
     queries              search queries (search actions)
     nodes                V2EX node names (v2ex node), e.g. ["outsourcing"]
     limit                results per query / node (default 10)
-    exclude_hosts        extra domains to drop (marketplaces like upwork.com, fiverr.com,
-                         freelancer.com, linkedin.com are always dropped)
+    exclude_hosts        extra domains to drop in addition to job boards and marketplaces
     url_contains         keep only results whose URL contains one of these strings
     title_include        regex; keep only results whose title matches (e.g. "\\[hiring\\]")
     title_exclude        regex; drop results whose title matches (e.g. "\\[for hire\\]")
     read_full            web channel only: `agent-reach web read` each kept result for the full
                          text and the page's own publication date (Jina Reader). REQUIRED for
-                         web results to become leads: search-index dates are never accepted.
+                         general web results to become leads: search-index dates are never accepted.
     max_reads            cap on web-read calls per run (default 30)
     add_current_month    append the current month and year to every query
 
@@ -270,6 +289,7 @@ class AgentReachCollector(Collector):
     --------------------------
     v2ex node            API `created` (creation time)               -> platform_created
     twitter search       decoded from the status id (snowflake)      -> platform_id
+    linkedin_posts       decoded from the activity id                -> platform_id
     web read (Jina)      the page's own "Published Time" metadata    -> page_published
     any search result    the search index's date (Exa)               -> NOT accepted
     web read via Exa     (fallback when Jina fails) index date       -> NOT accepted
@@ -330,7 +350,8 @@ class AgentReachCollector(Collector):
         exclude_hosts = {h.lower().removeprefix("www.") for h in o.get("exclude_hosts", [])}
         inc = re.compile(o["title_include"], re.I) if o.get("title_include") else None
         exc = re.compile(o["title_exclude"], re.I) if o.get("title_exclude") else None
-        read_full = bool(o.get("read_full", False)) and channel == "web"
+        linkedin_posts = channel == "web" and action == "search" and o.get("linkedin_posts")
+        read_full = bool(o.get("read_full", False)) and channel == "web" and not linkedin_posts
         reads_left = int(o.get("max_reads", 30))
         seen: set[str] = set()
         errors: list[str] = []
@@ -338,7 +359,14 @@ class AgentReachCollector(Collector):
         cutoff = self.earliest()
         suffix = now.strftime(" %B %Y") if o.get("add_current_month") else ""
 
-        for q in [f"{q}{suffix}" for q in o.get("queries", [])]:
+        for query in o.get("queries", []):
+            q = f"{query}{suffix}"
+            if linkedin_posts:
+                q = f"site:linkedin.com/posts/ {q} in published posts since {cutoff.date()}"
+            elif channel == "twitter" and backend == "opencli":
+                q = f"{q} since:{cutoff.date()}"
+                if self.window and self.window.end:
+                    q += f" until:{self.window.end.date() + timedelta(days=1)}"
             try:
                 results = client.call(channel, action, q, limit=limit, backend=backend)
             except PolicyViolation:
@@ -353,7 +381,15 @@ class AgentReachCollector(Collector):
                 url = it.get("url")
                 if not url or url in seen:
                     continue
-                if _excluded(url, exclude_hosts):
+                if linkedin_posts:
+                    published = linkedin_activity_time(url)
+                elif channel == "twitter":
+                    published = twitter_snowflake_time(url)
+                else:
+                    published = None
+                if (linkedin_posts or channel == "twitter") and published is None:
+                    continue
+                if _excluded(url, exclude_hosts, linkedin_posts=bool(linkedin_posts)):
                     continue
                 if url_contains and not any(u in url.lower() for u in url_contains):
                     continue
@@ -369,10 +405,7 @@ class AgentReachCollector(Collector):
                 # may be an index/crawl date, so it is NEVER used as the publication date;
                 # it only lets us skip page reads for results the index already calls old.
                 index_date = parse_publication_date(it.get("published_at"), fetched_at)
-                published, date_source = None, None
-                if channel == "twitter":
-                    published = twitter_snowflake_time(url)
-                    date_source = "platform_id" if published else None
+                date_source = "platform_id" if published else None
                 too_old = index_date is not None and index_date < cutoff
                 if read_full and reads_left > 0 and not too_old and date_source is None:
                     reads_left -= 1

@@ -35,6 +35,27 @@ export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) 
   const [sel, setSel] = useState(0);
   const [detail, setDetail] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [sourceOptions, setSourceOptions] = useState([]);
+
+  // Source filter options: the sources that have stored leads, named from the source catalogue
+  useEffect(() => {
+    let alive = true;
+    Promise.all([api.stats(), api.leadSources().catch(() => ({ sources: [] }))])
+      .then(([stats, catalog]) => {
+        if (!alive) return;
+        const labels = Object.fromEntries((catalog.sources || []).map((s) => [s.id, s.label]));
+        setSourceOptions(
+          Object.keys(stats.by_source || {})
+            .filter(Boolean)
+            .map((id) => ({ id, label: labels[id] || id }))
+            .sort((a, b) => a.label.localeCompare(b.label))
+        );
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [reloadKey]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -137,6 +158,17 @@ export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) 
             {STATUSES.map((s) => (
               <option key={s} value={s}>
                 {s ? s : "All statuses"}
+              </option>
+            ))}
+          </select>
+          <select value={filters.source} onChange={set("source")} title="Show leads from one source only">
+            <option value="">All sources</option>
+            {filters.source && !sourceOptions.some((o) => o.id === filters.source) && (
+              <option value={filters.source}>{filters.source}</option>
+            )}
+            {sourceOptions.map((o) => (
+              <option key={o.id} value={o.id}>
+                {o.label}
               </option>
             ))}
           </select>

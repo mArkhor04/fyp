@@ -8,13 +8,15 @@ import re
 import threading
 from datetime import datetime, timezone
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from bson import ObjectId
 from bson.errors import InvalidId
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
 from ..collectors import load_sources
+from ..collectors.base import CollectorError
 from ..collectors.agent_reach import ALLOWED_CHANNELS, BLOCKED_CHANNELS, AgentReachClient
 from ..config import Settings, get_settings
 from ..db import get_db
@@ -346,6 +348,22 @@ def llm_usage(days: int = Query(30, ge=1, le=365), db=Depends(get_db)):
 def get_lead_sources(refresh: bool = False, s: Settings = Depends(get_settings)):
     """Every source the dashboard may offer, with live Agent-Reach status. Single source of truth."""
     return lead_sources(s, refresh=refresh)
+
+
+@router.post("/lead-sources/x/login")
+def open_x_login(request: Request, s: Settings = Depends(get_settings)):
+    """Open a local desktop window for user-controlled sign-in."""
+    loopback = {"localhost", "127.0.0.1", "::1"}
+    origin = urlsplit(request.headers.get("origin", ""))
+    if (request.client is None or request.client.host not in loopback
+            or request.url.hostname not in loopback
+            or origin.scheme not in {"http", "https"} or origin.hostname not in loopback):
+        raise HTTPException(403, "Open X sign-in from the dashboard on the computer running the API.")
+    try:
+        AgentReachClient(s.agent_reach_bin, max(180, s.agent_reach_timeout)).open_x_login()
+    except CollectorError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    return {"opened": True}
 
 
 @router.post("/lead-sources/{source_id}/test")

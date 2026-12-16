@@ -25,6 +25,7 @@ export const api = {
   deleteLead: (id) => req(`/api/leads/${id}`, { method: "DELETE" }),
   deleteAllLeads: () => req(`/api/leads?confirm=DELETE_ALL_LEADS`, { method: "DELETE" }),
   leadSources: (refresh = false) => req(`/api/lead-sources${refresh ? "?refresh=true" : ""}`),
+  openXLogin: () => req("/api/lead-sources/x/login", { method: "POST" }),
   testSource: (id, windowParams) =>
     req(`/api/lead-sources/${encodeURIComponent(id)}/test?${new URLSearchParams(clean(windowParams))}`, { method: "POST" }),
   runPipeline: (sources, windowParams) =>
