@@ -17,6 +17,7 @@ Efficiency
 from __future__ import annotations
 
 import hashlib
+import re
 import logging
 from typing import Iterable
 
@@ -28,7 +29,7 @@ from .assessment import CATEGORIES, CRITERIA_MAX, LeadAssessment, finalize
 
 log = logging.getLogger(__name__)
 
-PROMPT_VERSION = "2026-12-13.project-contracts"  # invalidates cached classifications
+PROMPT_VERSION = "2026-12-16.project-contracts-clean"  # invalidates cached classifications
 
 SYSTEM_PROMPT = """You classify forum/social posts for a software agency. For EACH post decide what its AUTHOR wants,
 from the whole post - never from keywords alone.
@@ -85,6 +86,18 @@ text: <<<
 >>>"""
 
 
+_URL_RE = re.compile(r"https?://\S+|www\.\S+")
+_HASHTAG_RUN_RE = re.compile(r"(?:#[\w-]+[\s,]*){3,}")
+
+
+def clean_for_llm(text: str) -> str:
+    t = _URL_RE.sub("", text)
+    t = _HASHTAG_RUN_RE.sub(" ", t)
+    t = re.sub(r"[ \t\u00a0]+", " ", t)
+    t = re.sub(r"\n\s*\n+", "\n", t)
+    return t.strip()
+
+
 def est_tokens(text: str) -> int:
     return len(text) // 4 + 1
 
@@ -117,7 +130,8 @@ class GroqScorer:
         return h[:16]
 
     def post_text(self, lead: dict) -> str:
-        return (lead.get("text") or "")[: max(200, int(self.s.groq_max_post_chars))]
+        """Only what classification needs: no links, no hashtag blocks, no blank-line runs, capped length."""
+        return clean_for_llm(lead.get("text") or "")[: max(200, int(self.s.groq_max_post_chars))]
 
     def render_post(self, pid: str, lead: dict) -> str:
         return POST_TEMPLATE.format(pid=pid, source=lead.get("source", ""),

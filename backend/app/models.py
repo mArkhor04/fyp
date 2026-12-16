@@ -78,6 +78,9 @@ class Lead(BaseModel):
     # time window the lead was collected under ({"max_age_hours": 24} or {"start","end"});
     # the scoring gate and the expiry sweep re-check the lead against it
     collection_window: Optional[dict[str, Any]] = None
+    # stage 1 (heuristic screening, app.scoring.heuristic.screen) and stage-2 state
+    heuristic: Optional[dict[str, Any]] = None
+    ai_status: Optional[str] = None      # pending | filtered | analyzed | expired
     collected_at: datetime = Field(default_factory=utcnow)
     last_seen_at: datetime = Field(default_factory=utcnow)
     seen_count: int = 1

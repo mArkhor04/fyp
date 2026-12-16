@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable, Optional
@@ -16,6 +17,7 @@ from . import suppression
 from .contacts import extract_emails, extract_websites
 from .dedup import NearDupIndex, fingerprint, simhash, to_signed64
 from .normalize import canonical_url, detect_remote, extract_keywords, guess_company
+from .linkedin_text import is_linkedin_url, split_linkedin_text
 from .progress import Progress, progress_for
 from .recency import RecencyReason, TimeWindow, check_recency
 
@@ -39,6 +41,8 @@ class SourceStats:
     too_short: int = 0
     suppressed: int = 0
     deleted_before: int = 0    # the user deleted this post earlier
+    heuristic_passed: int = 0  # new leads that passed the stage-1 gate (eligible for Groq)
+    heuristic_filtered: int = 0  # new leads below the threshold / classified as not a client
     error: Optional[str] = None
 
 
@@ -78,12 +82,17 @@ def _reject(db, raw: RawItem, reason: str, now: datetime, detail: str = "") -> N
 def process_items(db, settings: Settings, items: Iterable[RawItem], stats: SourceStats,
                   index: NearDupIndex, now: Optional[datetime] = None,
                   near_dedup: bool = True, window: Optional[TimeWindow] = None,
-                  on_item: Optional[Callable[[SourceStats], None]] = None, **_ignored) -> None:
+                  on_item: Optional[Callable[[SourceStats], None]] = None,
+                  threshold: Optional[int] = None, **_ignored) -> None:
     """Normalise, filter, de-duplicate and store. The recency gate runs here,
     before anything is stored or sent to the LLM; there is no "allow undated"
     escape hatch any more."""
     now = now or datetime.now(timezone.utc)
     window = window or TimeWindow.last_days(settings.recency_days)
+    if threshold is None:
+        from ..scoring.screening import effective_threshold
+
+        threshold = effective_threshold(db, settings)
     for raw in items:
         stats.fetched += 1
         if on_item is not None:
@@ -120,6 +129,12 @@ def process_items(db, settings: Settings, items: Iterable[RawItem], stats: Sourc
 
         title = (raw.title or "").strip() or (raw.text or "").strip().split("\n", 1)[0][:200]
         text = (raw.text or "").strip()
+        if is_linkedin_url(raw.url):
+            # keep the post body as the lead text; the author's profile headline is metadata
+            text, headline, li_author = split_linkedin_text(text)
+            title = re.sub(r"\s*\|\s*[^|]{1,120}$", "", title) if li_author and title.endswith(li_author) else title
+            raw.extra = {**raw.extra, "platform": "linkedin", "author_headline": headline}
+            raw.author = raw.author or li_author
         if len(f"{title} {text}") < MIN_TEXT_CHARS:
             stats.too_short += 1
             _reject(db, raw, "too_short", now)
@@ -187,6 +202,17 @@ def process_items(db, settings: Settings, items: Iterable[RawItem], stats: Sourc
             status=LeadStatus.NEW,
             extra={**raw.extra, "simhash": to_signed64(sh)},
         )
+        # stage 1: heuristic screening (deterministic, no API call)
+        from ..scoring.screening import screen_lead
+
+        h = screen_lead({"title": lead.title, "text": lead.text, "source": lead.source, "url": lead.url,
+                         "extra": lead.extra}, threshold)
+        lead.heuristic = h
+        lead.ai_status = "pending" if h["passed"] or not settings.prefilter_enabled else "filtered"
+        if lead.ai_status == "pending":
+            stats.heuristic_passed += 1
+        else:
+            stats.heuristic_filtered += 1
         try:
             res = db.leads.insert_one(lead.model_dump(mode="python"))
         except DuplicateKeyError:
@@ -216,6 +242,9 @@ def run_collection(db, settings: Settings, only: list[str] | None = None,
     `progress` receives an event at every real step (see pipeline.progress)."""
     progress = progress or progress_for(db, run_id)
     window = window or TimeWindow.last_days(settings.recency_days)
+    from ..scoring.screening import effective_threshold
+
+    threshold = effective_threshold(db, settings)
     progress.event("init", f"Initializing lead collection (posts published in the {window.describe()})")
     report = RunReport(started_at=datetime.now(timezone.utc))
     index = NearDupIndex.from_db(db, report.started_at - timedelta(days=max(settings.recency_days, 30) * 2))
@@ -256,7 +285,7 @@ def run_collection(db, settings: Settings, only: list[str] | None = None,
                 log.warning("source %s: option allow_undated is no longer supported; undated "
                             "items are always rejected", c.name)
             process_items(db, settings, c.collect(), stats, index, window=window,
-                          near_dedup=bool(c.options.get("near_dedup", True)), on_item=tick)
+                          near_dedup=bool(c.options.get("near_dedup", True)), on_item=tick, threshold=threshold)
         except CollectorError as exc:
             stats.error = str(exc)
             log.warning("source %s failed: %s", c.name, exc)
@@ -274,9 +303,15 @@ def run_collection(db, settings: Settings, only: list[str] | None = None,
             progress.event("processing",
                            f"{label}: normalized {stats.fetched} post(s) - {dups} duplicate(s) removed, "
                            f"{stats.stale + stats.future_dated} outside the time window, "
-                           f"{stats.undated} without a trustworthy publication date, "
-                           f"{stats.inserted} new lead(s) saved",
+                           f"{stats.undated} without a trustworthy publication date",
                            current=i, total=total, source=c.name)
+            if stats.inserted:
+                progress.event("heuristic",
+                               f"{label}: heuristic scoring of {stats.inserted} new post(s) - "
+                               f"{stats.heuristic_passed} passed the threshold ({threshold}) and are eligible for "
+                               f"Groq, {stats.heuristic_filtered} filtered out; all {stats.inserted} saved with "
+                               f"their heuristic results",
+                               current=i, total=total, source=c.name)
     report.finished_at = datetime.now(timezone.utc)
     t = report.totals()
     log.info("collection totals (%s): %s", window.describe(), t)
@@ -285,7 +320,9 @@ def run_collection(db, settings: Settings, only: list[str] | None = None,
     progress.event("collected",
                    f"Collection completed: {t.get('fetched', 0)} post(s) collected, {dup_total} duplicate(s) "
                    f"removed, {t.get('stale', 0) + t.get('future_dated', 0) + t.get('undated', 0)} rejected by "
-                   f"the recency filter, {t.get('inserted', 0)} new lead(s) saved"
+                   f"the recency filter, {t.get('inserted', 0)} new post(s) saved and scored by heuristics: "
+                   f"{t.get('heuristic_passed', 0)} eligible for Groq, {t.get('heuristic_filtered', 0)} filtered "
+                   f"(threshold {threshold})"
                    + (f"; failed: {', '.join(failed)}" if failed else ""),
                    current=total, total=total, level="warning" if failed else "info")
     doc = {**report.to_doc(), "window": window.to_dict(), "window_label": window.describe(),

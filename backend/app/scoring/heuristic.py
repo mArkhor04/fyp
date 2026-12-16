@@ -24,13 +24,13 @@ BACKEND = "heuristic"
 
 _HIRE_NOUN = (r"(?:someone|somebody|developers?|devs?|engineers?|programmers?|coders?|freelancers?|agency|"
               r"agencies|team|contractors?|consultants?|experts?|designers?|data scientists?|analysts?|"
-              r"specialists?|person|partner|builder)")
+              r"specialists?|person|partners?|builders?)")
 _NOT_A_JOB = r"(?!\s+(?:jobs?|roles?|positions?|work|opportunit\w*|gigs?|internships?)\b)"
 
 HIRE_PATTERNS = [
     # "looking for / need / hiring (an experienced ML) engineer"
     re.compile(r"\b(?:looking for|look for|need|needs|needed|seeking|searching for|want|wanted|hiring|"
-               r"to hire|require|requires|in search of)\s+(?:an?\s+|some\s+|the\s+)?(?:[\w.+#/-]+\s+){0,3}?"
+               r"to hire|require|requires|in search of|scouting)\s+(?:an?\s+|some\s+|the\s+|\d+\s+)?(?:[\w.+#/-]+\s+){0,4}?"
                + _HIRE_NOUN + r"\b" + _NOT_A_JOB, re.I),
     # "someone / a developer to build / who can develop ..."
     re.compile(_HIRE_NOUN + r"\s+(?:to|who can|that can|who could|able to|for)\s+(?:help\s+(?:us\s+|me\s+)?)?"
@@ -40,6 +40,8 @@ HIRE_PATTERNS = [
     re.compile(r"\b(?:we|i)(?:'re|'m| are| am)?\s+(?:looking to|want to|planning to|would like to)\s+"
                r"(?:outsource|hire|contract)\b", re.I),
     re.compile(r"\bwho can (?:build|develop|create|make|automate|implement)\b", re.I),
+    # "AI Automation Expert Wanted", "Flutter developer needed"
+    re.compile(_HIRE_NOUN + r"\s+(?:wanted|needed|required)\b", re.I),
     # money offered for a specific piece of work: "paid bounty ($300) for fixing ...", "will pay $500 to build"
     re.compile(r"\b(?:paid bounty|bounty|will pay|paying|we pay|i pay)\b[^.\n]{0,40}?\b(?:for|to)\s+"
                r"(?:fix|build|develop|implement|add|creat|mak|integrat|migrat|automat)\w*", re.I),
@@ -91,7 +93,8 @@ CATEGORY_PATTERNS = [
     ("Web Development", r"\b(?:website|web ?app|web application|web development|frontend|front-end|backend|"
                         r"full[- ]?stack|e-?commerce|shopify|wordpress|landing page|react|next\.?js|django|"
                         r"laravel|saas|portal)\b"),
-    ("Python & Software Development", r"\b(?:python|software|api|script|desktop app|mvp|prototype)\b"),
+    ("Python & Software Development", r"\b(?:python|software|api|script|desktop app|mvp|prototype|apps?|saas|"
+                                      r"marketplace|platform)\b"),
 ]
 _CATS = [(c, re.compile(p, re.I)) for c, p in CATEGORY_PATTERNS]
 NON_TECH = re.compile(r"\b(?:plumb\w+|electrician|cleaner|babysit\w*|tutor|driver|cook|nanny|handyman|"
@@ -250,3 +253,223 @@ def prefilter_reason(lead: dict) -> Optional[str]:
     if not technical and not re.search(r"\b(?:need|looking|hire|hiring|quote|budget|pay|project)\b", text, re.I):
         return "no hiring language and no technical topic"
     return None
+
+
+# ======================================================================================
+# Stage 1 screening: the deterministic gate in front of Groq
+# ======================================================================================
+#
+# `screen()` gives every collected post a heuristic score (0-100), a preliminary
+# classification and the reasons, using the patterns above plus the signals below.
+# Posts scoring >= the configured threshold (HEURISTIC_MIN_SCORE, adjustable in the
+# dashboard) whose classification is not a confident negative go on to Groq; the
+# rest are stored as "filtered" and never sent unless the user forces it.
+#
+# Design rules:
+#   * topic keywords alone are worth very little (+5); a post needs request language
+#     to score well, and request language is weighed against negative context;
+#   * weaker phrasings ("can anyone recommend...", "need a website", "looking to build")
+#     still pass, so differently-worded requests reach Groq;
+#   * sellers phrased like buyers ("looking for companies with an AI project", "opening
+#     my calendar for paid projects", white-label partner calls) are pushed down;
+#   * non-English text cannot be judged by these English patterns and is passed on
+#     unless a platform rule (V2EX) recognises it.
+
+SCREEN_VERSION = "2026-12-16.screen-v1"
+
+REQUEST_PATTERNS = [
+    re.compile(r"\b(?:can|could) (?:anyone|someone|you(?: all)?) recommend\b|\bany recommendations? for (?:an? )?"
+               r"(?:good |reliable )?(?:dev|developer|agency|freelancer|team|company|firm|vendor|consultant)", re.I),
+    re.compile(r"\bwho (?:do you|would you) (?:know|recommend)\b|\blooking for (?:recommendations|referrals)\b", re.I),
+    re.compile(r"\b(?:i|we) (?:need|want|require) (?:an? |our |my )?(?:new |simple |custom )?(?:website|web ?site|"
+               r"web ?app|mobile app|app|application|dashboard|chat ?bot|ai agent|ai tool|automation|crm|"
+               r"e-?commerce (?:site|store)|online store|landing page|mvp|platform|portal|software)\b", re.I),
+    re.compile(r"\b(?:need|want|get|have)\s+(?:an? |my |our )?(?:[\w-]+\s+){0,2}?(?:website|app|dashboard|"
+               r"platform|chat ?bot|automation|software|tool|system)\s+(?:built|made|developed|created|done)\b", re.I),
+    re.compile(r"\b(?:need|needs|looking for)\s+help\s+(?:to\s+|with\s+)?(?:build|building|develop|developing|creat|"
+               r"automat|set(?:ting)? up|design|migrat|integrat)\w*", re.I),
+    re.compile(r"\b(?:looking|planning|want(?:ing)?|hoping)\s+to\s+(?:build|develop|create|launch)\s+(?:an?\s+|our\s+|my\s+)?"
+               r"(?:[\w-]+\s+){0,3}?(?:website|app|platform|mvp|dashboard|tool|saas|software|marketplace|system)\b", re.I),
+    re.compile(r"\b(?:quotes?|proposals?|estimates?|bids?)\s+(?:for|on)\s+(?:an?\s+|our\s+|my\s+|the\s+)?"
+               r"(?:[\w-]+\s+){0,3}?(?:project|website|app|build|development|platform|system)\b", re.I),
+    re.compile(r"\banyone (?:who can|that can|available to|able to|know (?:someone|anyone|a))\b", re.I),
+    re.compile(r"\b(?:looking for|seeking|need)\s+(?:an?\s+)?(?:tech(?:nical)?|development|implementation|"
+               r"software|ai)\s+(?:partner|vendor|agency|team|company|firm|help|support)\b", re.I),
+]
+HIRING_HEAD = re.compile(r"^\W{0,4}(?:#?hiring|we'?re hiring|now hiring)\b[^\n]{0,80}\b(?:freelanc\w*|contract\w*|"
+                         r"project|developer|dev|agency|consultant|team)\b", re.I | re.M)
+SELLER_PATTERNS = [
+    re.compile(r"\b(?:we|i)\s+(?:help|build|develop|design|create|offer|provide|deliver|specialize|automate)\s+"
+               r"(?:\w+\s+){0,3}?(?:businesses|companies|clients|brands|startups|founders|teams|you|your)\b", re.I),
+    re.compile(r"\bi can help (?:you|with|businesses|companies|your)\b|\bhere(?:'s| is) how (?:i|we) can help\b", re.I),
+    re.compile(r"\b(?:book|schedule) (?:a|your) (?:free )?(?:call|demo|consultation|strategy call)\b|"
+               r"\bfree (?:consultation|audit|demo|strategy call)\b", re.I),
+    re.compile(r"\b(?:opening|open) (?:up )?my calendar\b|\btaking on (?:a few |new |\d+ )?(?:new )?"
+               r"(?:clients|projects)\b|\baccepting new (?:clients|projects)\b|\b(?:slots?|spots?) (?:available|open|left)\b",
+               re.I),
+    re.compile(r"\blooking (?:to connect with|for) (?:\w+\s+){0,3}?(?:companies|businesses|clients|founders|startups|"
+               r"brands|agencies) (?:with|that|who)\b", re.I),
+    re.compile(r"\b(?:our|my) (?:services|portfolio|team can|agency (?:helps|offers|builds))\b|"
+               r"\b(?:dm|message|contact) (?:me|us) (?:to|for|if you) (?:get|start|build|discuss your|learn)\b", re.I),
+    re.compile(r"#(?:opentowork|freelancer(?:forhire|available)|hireme)\b|\bopen to (?:freelance|contract) work\b", re.I),
+]
+JOB_AD_PATTERNS = [
+    re.compile(r"\b(?:job opening|job opportunity|apply (?:now|here|via)|send (?:your |us your )?(?:resume|cv)|"
+               r"notice period|ctc|years of experience (?:required|needed)|immediate joiners?|walk-?in)\b", re.I),
+    EMPLOYMENT, STAFFING,
+]
+DISCUSSION_PATTERNS = [
+    re.compile(r"\b(?:what do you think|thoughts\?|agree\??|do you agree|let me know in the comments|here are \d+|"
+               r"\d+ (?:tips|lessons|ways|mistakes|reasons)|(?:excited|thrilled|proud|happy) to (?:share|announce)|"
+               r"we(?:'ve| have)? just launched|case study|webinar|newsletter|podcast episode|key takeaways?)\b", re.I),
+    *[rx for rx, _ in NON_LEAD],
+]
+# Recruiting partners/resellers is the sell side even though it says "looking for ... agency"
+PARTNER_RE = re.compile(r"\b(?:white[- ]label|referral partners?|partnership program|resell(?:er)?s?|"
+                        r"affiliate partners?)\b", re.I)
+# "agency partners" / "sales partners": either someone outsourcing projects or a seller -> mild, Groq decides
+PARTNER_SOFT_RE = re.compile(r"\b(?:agency|sales|delivery|tech(?:nology)?) partners\b", re.I)
+
+# V2EX (Chinese): [项目外包]/外包/需求/预算 = a client; [个人接单]/[远程接单]/接单/承接 = a seller
+V2EX_CLIENT = re.compile(r"项目外包|寻找.{0,10}(?:团队|开发|外包|技术)|找人(?:开发|做)|外包需求|预算|求(?:开发|外包)|招募|有偿")
+V2EX_SELLER = re.compile(r"个人接单|远程接单|接单|承接|接外包|承接各类")
+
+
+def _platform(lead: dict) -> str:
+    extra = lead.get("extra") or {}
+    if extra.get("platform"):
+        return extra["platform"]
+    url, src = (lead.get("url") or lead.get("canonical_url") or ""), lead.get("source") or ""
+    if "linkedin.com" in url or "linkedin" in src:
+        return "linkedin"
+    if "v2ex" in url or "v2ex" in src:
+        return "v2ex"
+    return src.split("_")[0] or "other"
+
+
+def _quote(m: re.Match) -> str:
+    return m.group(0).strip()[:70]
+
+
+def screen(lead: dict, threshold: int) -> dict:
+    """Stage-1 heuristic screening. Deterministic, no network. Returns
+    {score, classification, passed, threshold, reasons, signals, explanation, version}."""
+    title, body = lead.get("title") or "", lead.get("text") or ""
+    text = body if body.startswith(title) else f"{title}\n{body}"
+    extra = lead.get("extra") or {}
+    platform = _platform(lead)
+    pts: dict[str, int] = {}
+    why: list[str] = []
+
+    def add(key: str, points: int, reason: str) -> None:
+        pts[key] = pts.get(key, 0) + points
+        why.append(f"{'+' if points >= 0 else ''}{points} {reason}")
+
+    from .assessment import platform_seeker_label
+
+    label = platform_seeker_label(lead)
+    hire = _first(HIRE_PATTERNS, text)
+    tag = HIRING_TAG.search(title) or HIRING_TAG.search(body[:200]) or HIRING_HEAD.search(text[:300])
+    request = _first(REQUEST_PATTERNS, text)
+    hn_thread = extra.get("thread_kind") in ("who_is_hiring", "freelancer")
+    decisive = _first(SEEKER_DECISIVE, text)
+    suggestive = _first(SEEKER_SUGGESTIVE, text)
+    seller = _first(SELLER_PATTERNS, text)
+    if decisive and re.search(r"\b" + _HIRE_NOUN + r"\b", decisive.group(0), re.I):
+        decisive = None  # "looking for someone who can work with me" is a hiring request, not a job hunt
+    job_ad = _first(JOB_AD_PATTERNS, text)
+    discussion = _first(DISCUSSION_PATTERNS, text)
+    category = next((c for c, rx in _CATS if rx.search(text)), None)
+    contract = bool(CONTRACT.search(text))
+    letters = [c for c in text if c.isalpha()]
+    non_english = bool(letters) and sum(c.isascii() for c in letters) / len(letters) < 0.8
+
+    # ---- positive evidence of a project request
+    if hire:
+        add("hiring_phrase", 45, f'hiring phrase "{_quote(hire)}"')
+    if tag and not hire:
+        add("hiring_tag", 30, f'hiring label "{_quote(tag)}"')
+    if hn_thread and not (hire or tag):
+        add("hiring_thread", 30, "post in a hiring thread")
+    if request:
+        add("request_phrase", 25 if not (hire or tag) else 10, f'project request "{_quote(request)}"')
+    asking = bool(hire or tag or request or hn_thread)
+    if category:
+        add("technical_topic", 15 if asking else 5, f"technical topic: {category}")
+    if asking:
+        if BUDGET.search(text):
+            add("budget", 8, "budget / payment mentioned")
+        if TIMELINE.search(text):
+            add("timeline", 5, "timeline mentioned")
+        if BUSINESS.search(text):
+            add("business_context", 5, "business context")
+        if contract:
+            add("project_based", 5, "freelance / contract / project-based")
+        if SCOPE.search(text):
+            add("scope", 4, "scope details")
+
+    # ---- platform rules
+    if platform == "v2ex" and non_english:
+        if V2EX_SELLER.search(text) and not V2EX_CLIENT.search(text[:120]):
+            add("v2ex_seller", -60, "V2EX seller tag (接单/承接)")
+        elif V2EX_CLIENT.search(text):
+            add("v2ex_client", 55, "V2EX client request (外包/需求/预算)")
+    if platform == "linkedin" and re.search(r"#hiring\b", text, re.I) and contract and not hire:
+        add("linkedin_hiring_tag", 15, "#hiring with freelance/project terms")
+
+    # ---- negative evidence
+    if label:
+        add("self_label", -80, label)
+    if decisive:
+        add("job_seeker", -60, f'job seeker / self-promotion "{_quote(decisive)}"')
+    elif suggestive and not asking:
+        add("self_description", -15, f'describes own skills "{_quote(suggestive)}"')
+    partner = PARTNER_RE.search(text)
+    if partner and not (hire or request):
+        add("partner_call", -55, f'white-label / reseller / referral offer "{_quote(partner)}"')
+    elif partner:  # with a hiring request it may be a buyer wanting a white-label delivery partner
+        add("partner_ambiguous", -25, f'white-label / reseller wording "{_quote(partner)}" (ambiguous: Groq decides)')
+    elif PARTNER_SOFT_RE.search(text):
+        add("partner_soft", -15, f'partner call "{_quote(PARTNER_SOFT_RE.search(text))}" (ambiguous: Groq decides)')
+    if seller:
+        add("seller", -45 if not hire else -30, f'offers services "{_quote(seller)}"')
+    if job_ad and not contract:
+        add("employment_ad", -30, f'employee job ad "{_quote(job_ad)}"')
+    if discussion and not asking:
+        add("discussion", -25, f'discussion / announcement "{_quote(discussion)}"')
+    if NON_TECH.search(text) and not category:
+        add("non_technical", -30, "non-technical request")
+
+    if non_english and not any(k.startswith("v2ex") for k in pts):
+        pts.clear()
+        why[:] = ["non-English post: the rule patterns cannot judge it, sent to Groq"]
+        score = max(threshold, 50)
+    else:
+        score = max(0, min(100, sum(pts.values())))
+
+    # ---- preliminary classification
+    if label or decisive or pts.get("partner_call") or (seller and not (hire or tag or request)) \
+            or pts.get("v2ex_seller"):
+        classification = "job_seeker"
+    elif (job_ad and not contract and not request) and not (platform == "linkedin" and contract):
+        classification = "employment_ad"
+    elif asking or pts.get("v2ex_client"):
+        classification = "potential_client"
+    elif discussion:
+        classification = "discussion"
+    elif not category and not non_english:
+        classification = "irrelevant"
+    else:
+        classification = "unclear"
+    passed = score >= threshold and classification in ("potential_client", "unclear")
+    if passed:
+        explanation = f"Selected for AI analysis: heuristic score {score} >= threshold {threshold}"
+    elif classification not in ("potential_client", "unclear"):
+        explanation = f"Filtered: classified as {classification.replace('_', ' ')} (score {score})"
+    else:
+        explanation = f"Filtered: heuristic score {score} < threshold {threshold}"
+    if not asking and classification in ("unclear", "irrelevant", "discussion") and not non_english:
+        explanation += "; no request to build or hire found"
+    return {"score": int(score), "classification": classification, "passed": passed, "threshold": int(threshold),
+            "reasons": why[:12], "signals": pts, "platform": platform, "explanation": explanation,
+            "version": SCREEN_VERSION}

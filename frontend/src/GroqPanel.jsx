@@ -75,6 +75,8 @@ export default function GroqPanel({ notify }) {
         </div>
       )}
 
+      <ThresholdCard notify={notify} />
+
       <h3>
         Usage, last 30 days <button className="ghost tiny" onClick={load}>↻</button>
       </h3>
@@ -92,6 +94,16 @@ export default function GroqPanel({ notify }) {
             sub={`too old ${fmt(rej.outdated)} · no trusted date ${fmt(rej.no_trusted_date)} · duplicates ${fmt(rej.duplicates)} · rules ${fmt(usage.leads_prefiltered)}`}
           />
           <Card label="Posts collected" value={fmt(usage.items_collected)} sub={`${fmt(usage.leads_deferred)} deferred by limits`} />
+          <Card
+            label="Heuristic stage (scoring runs)"
+            value={`${fmt(usage.eligible_for_groq)} eligible`}
+            sub={`${fmt(usage.heuristic_evaluated)} evaluated · ${fmt(usage.heuristic_filtered)} filtered (never sent)`}
+          />
+          <Card
+            label="Sent to Groq"
+            value={fmt(usage.sent_to_groq)}
+            sub={`${fmt(usage.leads_from_cache)} skipped (cached) · ${fmt(usage.failed_ai_analyses)} failed`}
+          />
         </div>
       )}
       {usage?.last_call && (
@@ -111,6 +123,91 @@ function Card({ label, value, sub }) {
       <div className="muted small">{label}</div>
       <div className="big">{value}</div>
       {sub && <div className="muted small">{sub}</div>}
+    </div>
+  );
+}
+
+function ThresholdCard({ notify }) {
+  const [cfg, setCfg] = useState(null);
+  const [value, setValue] = useState(null);
+  const [preview, setPreview] = useState(null);
+  const [saving, setSaving] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const c = await api.heuristicSettings();
+      setCfg(c);
+      setValue(c.min_score);
+      setPreview(null);
+    } catch (e) {
+      notify(`Could not load the heuristic threshold: ${e.message}`, "error");
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  useEffect(() => {
+    if (!cfg || value === null || value === cfg.min_score) return setPreview(null);
+    const t = setTimeout(async () => {
+      try {
+        setPreview((await api.heuristicSettings(value)).preview);
+      } catch {}
+    }, 250);
+    return () => clearTimeout(t);
+  }, [value, cfg]);
+
+  const save = async (v) => {
+    setSaving(true);
+    try {
+      const c = await api.saveHeuristicThreshold(v);
+      setCfg(c);
+      setValue(c.min_score);
+      setPreview(null);
+      notify(`Heuristic threshold set to ${c.min_score} — applies to the next collection and scoring runs`);
+    } catch (e) {
+      notify(e.message, "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (!cfg) return null;
+  const hist = Object.entries(cfg.score_histogram || {});
+  const max = Math.max(1, ...hist.map(([, n]) => n));
+  return (
+    <div className="threshold-card">
+      <b>AI filter threshold (stage 1 → Groq)</b>
+      <p className="muted small">
+        Every collected post gets a heuristic score (0–100, no AI). Only posts scoring at least the threshold — and not
+        classified as job seeker, job ad, discussion or irrelevant — are sent to Groq. Lower = more posts analysed
+        (more API usage); higher = fewer. Current: <b>{cfg.min_score}</b> ({cfg.source}; default {cfg.default}).
+        {!cfg.gate_enabled && <b className="error"> The gate is OFF (PREFILTER_ENABLED=false): every post goes to Groq.</b>}
+      </p>
+      <input type="range" min="0" max="100" value={value ?? 0} onChange={(e) => setValue(Number(e.target.value))} />{" "}
+      <b>{value}</b>{" "}
+      <button onClick={() => save(value)} disabled={saving || value === cfg.min_score}>
+        Save threshold
+      </button>{" "}
+      <button className="ghost" onClick={() => save(null)} disabled={saving || cfg.source.startsWith("env")}>
+        Reset to default
+      </button>
+      <div className="muted small">
+        Stored posts with a heuristic score: {fmt(cfg.posts_with_heuristic)} · would pass now: {fmt(cfg.would_pass_now)}
+        {preview && (
+          <>
+            {" "}
+            · at <b>{preview.min_score}</b>: <b>{fmt(preview.would_pass)}</b> would pass
+          </>
+        )}
+      </div>
+      <div className="hist" title="Heuristic score distribution of stored posts (highlighted = at or above the slider)">
+        {hist.map(([k, n]) => (
+          <div key={k} className={Number(k.split("-")[0]) + 9 >= (value ?? 0) ? "on" : ""} style={{ height: `${(n / max) * 100}%` }}
+               title={`${k}: ${n} post(s)`} />
+        ))}
+      </div>
     </div>
   );
 }

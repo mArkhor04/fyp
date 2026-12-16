@@ -45,6 +45,7 @@ from ..pipeline.recency import RecencyResult, TimeWindow, check_recency
 from . import heuristic
 from .assessment import finalize
 from .llm import GroqScorer, to_score
+from .screening import PASSABLE, effective_threshold, gate
 
 log = logging.getLogger(__name__)
 decisions = logging.getLogger("leadgen.scoring")
@@ -128,6 +129,15 @@ def _gate_score(lead: dict, rec: RecencyResult, settings: Settings, scorer: str,
     return to_score(a, scorer)
 
 
+def _filtered_raw(h: dict) -> dict:
+    """Assessment input for a post the heuristic gate filtered (never sent to Groq)."""
+    intent = {"job_seeker": "offering_services", "employment_ad": "hiring_employee",
+              "discussion": "discussion"}.get(h.get("classification"), "other")
+    return {"intent": intent, "confidence": 0.9, "author_role": "other",
+            "reasoning": f"Not sent to Groq. {h.get('explanation', '')}. "
+                         + "; ".join((h.get("reasons") or [])[:4])}
+
+
 def _prefilter_raw(reason: str) -> dict:
     seeker = reason.startswith("job seeker")
     return {"intent": "offering_services" if seeker else "other",
@@ -153,7 +163,13 @@ def score_pending(db, settings: Settings, limit: int = 200, rescore: bool = Fals
     """Score pending leads. `progress` receives an event at every real step."""
     progress = progress or progress_for(db, run_id)
     progress.event("score_init", "Initializing lead scoring" + (" (re-scoring all leads)" if rescore else ""))
-    q: dict = {} if rescore else {"score": None}
+    threshold = effective_threshold(db, settings)
+    # Unscored leads, plus leads the gate filtered earlier whose heuristic score now clears a
+    # LOWERED threshold. Leads already analyzed are not touched (their Groq answers are kept).
+    q: dict = {} if rescore else {"$or": [
+        {"score": None},
+        {"ai_status": "filtered", "heuristic.score": {"$gte": threshold},
+         "heuristic.classification": {"$in": list(PASSABLE)}}]}
     q["status"] = {"$nin": FINAL_STATUSES}
 
     mode = settings.scoring_backend
@@ -171,20 +187,23 @@ def score_pending(db, settings: Settings, limit: int = 200, rescore: bool = Fals
         log.warning(skipped_reason)
 
     done = {"scored": 0, "llm": 0, "heuristic": 0, "fallbacks": 0, "expired": 0, "deferred": 0,
-            "prefiltered": 0, "cache_hits": 0, "groq_requests": 0,
-            "qualified": 0, "uncertain": 0, "rejected": 0}
+            "prefiltered": 0, "cache_hits": 0, "groq_requests": 0, "heuristic_evaluated": 0, "eligible": 0,
+            "threshold": threshold, "qualified": 0, "uncertain": 0, "rejected": 0}
     started = datetime.now(timezone.utc)
     llm_error: Optional[str] = None
 
-    def save(lead: dict, sc, rec: RecencyResult, cached: bool = False) -> None:
-        base = sc if sc.backend in ("heuristic", "recency-gate", "prefilter") else heuristic.score(lead, rec, settings)
+    def save(lead: dict, sc, rec: RecencyResult, cached: bool = False, ai_status: Optional[str] = None,
+             h: Optional[dict] = None) -> None:
+        base = sc if sc.backend in ("heuristic", "recency-gate", "prefilter", "heuristic-filter") \
+            else heuristic.score(lead, rec, settings)
         if cached:
             sc.assessment["from_cache"] = True
         decision = sc.assessment.get("decision")
         status = status_after_score(lead, sc.value, settings.qualify_threshold, decision, rec.valid)
         db.leads.update_one({"_id": lead["_id"]}, {"$set": {
             "score": sc.model_dump(mode="python"), "baseline_score": base.model_dump(mode="python"),
-            "recency": rec.as_dict(), "status": status}})
+            "recency": rec.as_dict(), "status": status,
+            **({"ai_status": ai_status} if ai_status else {}), **({"heuristic": h} if h else {})}})
         a = sc.assessment
         decisions.info("scored lead=%s backend=%s decision=%s score=%s intent=%s conf=%s cached=%s reasons=%s",
                        lead["_id"], sc.backend, decision, a.get("relevance_score"), a.get("intent"),
@@ -193,49 +212,67 @@ def score_pending(db, settings: Settings, limit: int = 200, rescore: bool = Fals
         if decision in done:
             done[decision] += 1
 
-    # ---- phase 1: deterministic gates and cache --------------------------------------
+    # ---- phase 1: recency, stage-1 heuristic gate, cache (no API calls) ---------------
     to_groq: list[tuple[dict, RecencyResult, str]] = []
     pending = list(db.leads.find(q).sort("collected_at", -1).limit(limit))
-    progress.event("score_fetch", f"Retrieved {len(pending)} {'lead(s)' if rescore else 'unscored lead(s)'}",
-                   current=0, total=len(pending))
+    reopened = sum(1 for x in pending if x.get("ai_status") == "filtered" and x.get("score") is not None)
+    progress.event("score_fetch",
+                   f"Retrieved {len(pending)} post(s) to process"
+                   + (f" ({reopened} filtered earlier, now above the threshold {threshold})" if reopened else "")
+                   + (" - re-scoring all leads" if rescore else ""), current=0, total=len(pending))
     if pending:
-        progress.event("score_prepare", "Preparing posts: checking publication dates, rules and earlier results",
+        progress.event("score_prepare", f"Preparing posts: checking publication dates, heuristic gate "
+                                        f"(threshold {threshold}) and cached Groq results",
                        current=0, total=len(pending))
     for n, lead in enumerate(pending, 1):
         progress.position("score_prepare", n, len(pending))
         rec = lead_recency(lead, settings, now, None if lead.get("collection_window") else window)
         if not rec.valid:
-            save(lead, _gate_score(lead, rec, settings, "recency-gate"), rec)
+            save(lead, _gate_score(lead, rec, settings, "recency-gate"), rec, ai_status="expired")
             done["expired"] += 1
             continue
         if not use_llm:
             sc = heuristic.score(lead, rec, settings)
             if skipped_reason:
                 sc.assessment["groq_skipped_reason"] = skipped_reason
-            save(lead, sc, rec)
+            save(lead, sc, rec, ai_status="rules_only")
             done["heuristic"] += 1
             continue
-        reason = heuristic.prefilter_reason(lead) if settings.prefilter_enabled else None
-        if reason:
-            save(lead, _gate_score(lead, rec, settings, "prefilter", _prefilter_raw(reason)), rec)
+        # stage 1: heuristic gate (stored at collection; recomputed when rules/threshold changed)
+        h = gate(lead, threshold)
+        done["heuristic_evaluated"] += 1
+        if settings.prefilter_enabled and not h["passed"]:
+            save(lead, _gate_score(lead, rec, settings, "heuristic-filter", _filtered_raw(h)), rec,
+                 ai_status="filtered", h=h)
             done["prefiltered"] += 1
             continue
+        done["eligible"] += 1
         key = cache_key(scorer, lead)
         hit = db.llm_cache.find_one({"key": key})
         if hit:
-            save(lead, scorer.finalize(hit["raw"], lead, rec), rec, cached=True)
+            save(lead, scorer.finalize(hit["raw"], lead, rec), rec, cached=True, ai_status="analyzed", h=h)
             done["cache_hits"] += 1
             continue
+        db.leads.update_one({"_id": lead["_id"]}, {"$set": {"heuristic": h, "ai_status": "pending"}})
         to_groq.append((lead, rec, key))
 
     if pending:
-        progress.event(
-            "score_filter",
-            f"Filtered without AI: {done['expired']} outside the time window, {done['prefiltered']} job seeker / "
-            f"non-hiring post(s) rejected by rules, {done['cache_hits']} reused from earlier Groq results"
-            + (f", {done['heuristic']} scored by the rule-based scorer" if not use_llm and done["heuristic"] else "")
-            + f" - {len(to_groq)} post(s) need Groq",
-            current=len(pending) - len(to_groq), total=len(pending))
+        if use_llm:
+            progress.event(
+                "score_filter",
+                f"Heuristic gate: {done['heuristic_evaluated']} post(s) evaluated - {done['eligible']} eligible for "
+                f"Groq, {done['prefiltered']} filtered (below {threshold} or not a client); "
+                f"{done['expired']} outside the time window",
+                current=len(pending) - len(to_groq), total=len(pending))
+            progress.event(
+                "score_filter",
+                f"Skipped {done['cache_hits']} post(s) already analyzed (cached Groq results, no API call) - "
+                f"{len(to_groq)} post(s) will be sent to Groq (text trimmed to {settings.groq_max_post_chars} "
+                f"characters, {max(1, int(settings.groq_batch_size))} per request)",
+                current=len(pending) - len(to_groq), total=len(pending))
+        elif done["heuristic"]:
+            progress.event("score_filter", f"{done['heuristic']} post(s) scored by the rule-based scorer",
+                           current=len(pending), total=len(pending))
     if skipped_reason:
         progress.event("score_filter", skipped_reason, level="warning")
 
@@ -249,7 +286,7 @@ def score_pending(db, settings: Settings, limit: int = 200, rescore: bool = Fals
         sc = heuristic.score(lead, rec, settings)
         sc.assessment["llm_fallback"] = True
         sc.assessment["llm_fallback_reason"] = why[:200]
-        save(lead, sc, rec)
+        save(lead, sc, rec, ai_status="failed")
         done["fallbacks"] += 1
         done["heuristic"] += 1
 
@@ -308,7 +345,7 @@ def score_pending(db, settings: Settings, limit: int = 200, rescore: bool = Fals
                 done["deferred"] += 1
                 continue
             remember(key, raw)
-            save(lead, scorer.finalize(raw, lead, rec), rec)
+            save(lead, scorer.finalize(raw, lead, rec), rec, ai_status="analyzed")
             done["llm"] += 1
         handled += len(batch)
         progress.position("score_results", handled, n_groq)
@@ -329,9 +366,10 @@ def score_pending(db, settings: Settings, limit: int = 200, rescore: bool = Fals
     log.info("scoring totals: %s", done)
     progress.event(
         "score_done",
-        f"Scoring completed: {done['scored']} lead(s) scored ({done['llm']} by Groq in {done['groq_requests']} "
-        f"request(s), {done['cache_hits']} from cache, {done['prefiltered'] + done['expired']} by rules) - "
-        f"{done['qualified']} qualified, {done['uncertain']} uncertain, {done['rejected']} rejected"
+        f"Scoring completed: {done['heuristic_evaluated']} evaluated by heuristics, {done['prefiltered']} filtered, "
+        f"{done['eligible']} eligible for Groq - {done['llm']} scored by Groq in {done['groq_requests']} request(s), "
+        f"{done['cache_hits']} reused from cache, {done['fallbacks']} failed AI analyses"
+        f"; {done['qualified']} qualified, {done['uncertain']} uncertain, {done['rejected']} rejected"
         + (f"; {done['deferred']} left unscored because Groq stopped" if done["deferred"] else "")
         + (f"; {done['fallbacks']} fell back to the rule-based scorer" if done["fallbacks"] else ""),
         current=done["scored"], total=done["scored"] + done["deferred"],
