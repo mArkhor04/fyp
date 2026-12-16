@@ -143,7 +143,9 @@ def test_ingest_logs_rejections(db, settings, caplog):
 # --- scoring / display / export ------------------------------------------------------------
 
 def _store(db, settings, days, sid="1", now=None):
-    process_items(db, settings, [item(sid, days)], SourceStats(), NearDupIndex(), now=now or NOW)
+    reference = now or NOW
+    process_items(db, settings, [item(sid, days, posted=reference - timedelta(days=days))],
+                  SourceStats(), NearDupIndex(), now=reference)
 
 
 def test_lead_that_ages_out_is_expired_and_never_sent_to_llm(db, settings):

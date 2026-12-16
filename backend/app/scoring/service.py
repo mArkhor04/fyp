@@ -118,7 +118,7 @@ def expire_stale(db, settings: Settings, now: Optional[datetime] = None) -> int:
 
 def _rules(settings: Settings) -> dict:
     return dict(qualify_threshold=settings.qualify_threshold, uncertain_threshold=settings.uncertain_threshold,
-                min_confidence=settings.min_confidence, accept_employment_jobs=settings.accept_employment_jobs)
+                min_confidence=settings.min_confidence)
 
 
 def _gate_score(lead: dict, rec: RecencyResult, settings: Settings, scorer: str, raw: dict | None = None):

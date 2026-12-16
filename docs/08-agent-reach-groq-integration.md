@@ -91,20 +91,19 @@ removed from the project.
 |---|---|---|---|
 | `web` (search + read) | nothing | **Lead source** `ar_web_dev_partner`: Exa search, then Jina reads each page | Only Jina's "Published Time", read from the page itself, is accepted. Exa's result date and Exa's fallback reader are not. In live tests most pages had no date, so most results are rejected. |
 | `v2ex` (`node`, `read`, `hot`) | nothing (public V2EX API; about 120 requests/hour per IP) | **Lead source** `ar_v2ex_outsourcing`: the `outsourcing` board | API `created` time: **trusted**. Works well. Posts are mostly Chinese, and Groq classifies them correctly. |
-| `twitter` (`search`) | `--backend public-web`: nothing. Default backend `opencli`: `agent-reach login twitter`, a logged-in browser session | **Lead source** `ar_twitter_public`, **public-web only** (Exa search limited to x.com) | Creation time decoded from the post ID (exact), **trusted**. In live tests Agent-Reach found no usable results ("Public web returned no usable content"). |
+| `twitter` (`search`) | Public search needs no credentials. Live search uses the Agent-Reach X session opened from the dashboard. | `ar_twitter_public` (Exa index) and `ar_twitter_live` (OpenCLI) | Creation time decoded from the post ID. The tested public query returned no usable results. |
 | `reddit` (`search`, `read`, `subreddit`) | `--backend public-web`: nothing. `opencli`: `agent-reach login reddit` | **Lead source** `ar_reddit_public`, **public-web only**, off by default | Search-index dates only, so **rejected**. Reddit blocks the page reader. For dated Reddit posts use **`reddit_hiring` (official API)**. |
 | `facebook` (`search`, `profile`) | `--backend public-web`: nothing. `opencli`: `agent-reach login facebook` | **Lead source** `ar_facebook_public`, **public-web only**, off by default | Search-index dates only, so **rejected** |
-| `linkedin` (`jobs`, `read`) | `opencli`: `agent-reach login linkedin`; public-web reads linkedin.com pages | **Blocked** | Out of scope in the project proposal; LinkedIn's User Agreement prohibits scraping and automation. Its results are job ads anyway. |
+| LinkedIn public posts | No credentials | `ar_linkedin_posts`: Agent-Reach `web search` scoped to LinkedIn posts | Accepts post activity IDs for publication time. The dedicated LinkedIn job channel is disabled. |
 | `instagram` | `agent-reach login instagram` (browser) | Blocked | Browser-session automation; its search finds users, not posts |
 | `xiaohongshu`, `boss` | browser login | Blocked | Browser-session automation; not a client market (Boss is a job-seeker platform) |
 | `github` (`search`, `read`) | nothing (`agent-reach configure github-token` optional) | Not used | `github search` finds repositories, not hiring posts. The native `github_paid_issues` source searches issues. |
 | `youtube`, `bilibili`, `xueqiu`, `xiaoyuzhou` | none / browser login / Groq key (transcription) | Not used | Videos, stocks and podcasts, not hiring posts |
 
 "Blocked" is enforced in code (`app/collectors/agent_reach.py`). The gate checks the
-channel, the action **and the backend**: Reddit, X and Facebook can only run with
-`--backend public-web`. In that mode Agent-Reach searches Exa with `site:` filters and
-never falls back to a logged-in browser. The platform itself is never contacted, and
-its pages are never read.
+channel, the action **and the backend**. Reddit and Facebook use `--backend public-web`.
+X supports both public-web and an explicit OpenCLI source. LinkedIn posts use a
+domain-scoped Exa query through Agent-Reach without fetching LinkedIn pages.
 
 ### Platforms Agent-Reach does not cover with real dates
 
@@ -130,8 +129,9 @@ agent-reach v2ex node outsourcing --limit 3
 agent-reach reddit search "[Hiring] developer" --limit 3 --backend public-web
 ```
 
-- **No `agent-reach add`, `login` or `configure` is needed** for the sources this app
-  uses.
+- For X live search, open **Sources & compliance → Sign in to X**. Complete sign-in
+  in Agent-Reach's browser, then re-check the source picker and test X live search.
+  LinkedIn public posts and X public search require no sign-in.
 - Optional: if Exa or Jina are blocked on your network, run
   `agent-reach configure proxy http://host:port`.
 - Agent-Reach keeps its own settings in `~/.agent-reach/config.yaml`.
@@ -284,9 +284,9 @@ leads analysed, leads served from cache, and leads rejected before Groq (by reas
 
 **Not possible because of platform restrictions or policy**
 
-- Logged-in browser routes in Agent-Reach (Reddit, X, Facebook, Instagram, LinkedIn,
+- Logged-in browser routes in Agent-Reach (Reddit, Facebook, Instagram, LinkedIn,
   Xiaohongshu, Boss): blocked by the project's compliance policy.
-- LinkedIn: blocked completely.
+- LinkedIn's dedicated job-listing channel is disabled. The public-post source searches the Exa index.
 - Reddit and Facebook through public search: technically work, but carry no
   trustworthy publication date, so the strict recency rule rejects them. This is
   expected, not a fault.

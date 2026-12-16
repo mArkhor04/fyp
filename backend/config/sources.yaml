@@ -7,8 +7,9 @@
 # gate in app/collectors/agent_reach.py:
 #   web                        search + read (Exa + Jina, no login)
 #   v2ex                       public API
-#   reddit / twitter / facebook  search ONLY with `backend: public-web`
-#                              (search-index results, never a logged-in browser)
+#   reddit / facebook          public-web search index
+#   twitter                    public-web or user-connected OpenCLI search
+#   LinkedIn posts             public web search scoped to LinkedIn posts
 # Native collectors remain where Agent-Reach has no equivalent with real
 # publication dates: Hacker News, GitHub issues, Reddit official API, RSS.
 #
@@ -59,13 +60,44 @@ sources:
     options:
       channel: twitter
       action: search
-      backend: public-web      # required by policy: no logged-in browser session
+      backend: public-web
       limit: 10
       queries:
         - "looking for a developer to build"
         - "need someone to build an app for my business"
         - "hiring a freelancer to build a website"
         - "looking for an AI developer to automate"
+
+  - name: ar_twitter_live
+    label: "X / Twitter (Agent-Reach live search)"
+    description: "Search posts on X using the account you connect in Sources & compliance"
+    kind: agent_reach
+    enabled: false
+    options:
+      channel: twitter
+      action: search
+      backend: opencli
+      limit: 15
+      queries:
+        - '"looking for" "developer" "to build"'
+        - '"need someone" "build" "website"'
+        - '"looking for" "freelancer" "automation"'
+        - '"seeking" "development agency" "project"'
+
+  - name: ar_linkedin_posts
+    label: "LinkedIn public posts (Agent-Reach)"
+    description: "Indexed LinkedIn posts about projects, RFPs and scoped contracts. No LinkedIn sign-in required."
+    kind: agent_reach
+    enabled: true
+    options:
+      channel: web
+      action: search
+      linkedin_posts: true
+      limit: 15
+      queries:
+        - "client looking for a freelance developer to build a website or app"
+        - "company request for proposal web development or app development"
+        - "looking for a technical consultant or automation agency for a paid project"
 
   - name: ar_reddit_public
     label: "Reddit (Agent-Reach public search)"

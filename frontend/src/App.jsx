@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api } from "./api.js";
 import Overview from "./Overview.jsx";
 import LeadReview from "./LeadReview.jsx";
@@ -33,10 +33,10 @@ export default function App() {
     } catch {}
   }, [reviewer]);
 
-  const notify = (msg, kind = "info") => {
+  const notify = useCallback((msg, kind = "info") => {
     setToast({ msg, kind });
     setTimeout(() => setToast(null), 3500);
-  };
+  }, []);
 
   const run = async (fn, label) => {
     try {

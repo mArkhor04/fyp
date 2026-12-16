@@ -190,8 +190,7 @@ def tentative_reason(evidence: str, title: str, text: str) -> Optional[str]:
 # --- the decision ------------------------------------------------------------------------
 
 def finalize(raw: dict, lead: dict, recency: RecencyResult, *, scorer: str,
-             qualify_threshold: float, uncertain_threshold: float, min_confidence: float,
-             accept_employment_jobs: bool = False) -> LeadAssessment:
+             qualify_threshold: float, uncertain_threshold: float, min_confidence: float) -> LeadAssessment:
     """Validate a proposed classification and apply the hard rules."""
     raw = raw if isinstance(raw, dict) else {}
     intent = _enum(raw.get("intent"), INTENTS)
@@ -228,12 +227,10 @@ def finalize(raw: dict, lead: dict, recency: RecencyResult, *, scorer: str,
             reasons.append("job seeker: the author is offering their own services / looking for work")
         lead_type, zero = "job_seeker", True
 
-    # 4. employee job ads are not outsourced projects (unless configured)
-    elif intent == "hiring_employee" or lead_type == "employment_job":
-        if not accept_employment_jobs:
-            reasons.append("employment job advertisement, not an outsourced project")
-            zero = True
-        lead_type = "employment_job"
+    # 4. reject staffing vacancies
+    elif intent == "hiring_employee" or lead_type == "employment_job" or role == "employer":
+        reasons.append("employment or staffing vacancy")
+        intent, lead_type, role, zero = "hiring_employee", "employment_job", "employer", True
 
     # 5. no request at all (discussion, showcase, tutorial, news, career advice...)
     elif intent in NON_LEAD_INTENTS or lead_type == "not_a_lead":

@@ -36,8 +36,7 @@ CHANNEL_ASSESSMENT: dict[str, dict[str, str]] = {
                "limits": "Exa rate limit",
                "dates": "Search-index dates only -> results are REJECTED by the recency gate. "
                         "For dated Reddit posts use the native `reddit_hiring` source (official API keys)"},
-    "twitter": {"lead_use": "lead_source", "auth": "none for --backend public-web; opencli needs "
-                "`agent-reach login twitter` (browser session) - blocked by policy",
+    "twitter": {"lead_use": "lead_source", "auth": "none for public search",
                 "access": "public-web: Exa search scoped to site:x.com / twitter.com",
                 "limits": "Exa rate limit; often returns no usable results",
                 "dates": "Exact creation time decoded from the post id (snowflake) - accepted"},
@@ -68,8 +67,8 @@ CHANNEL_ASSESSMENT: dict[str, dict[str, str]] = {
                    "why": "Podcast transcription, not hiring posts"},
     "instagram": {"lead_use": "blocked", "auth": "`agent-reach login instagram` (browser session)",
                   "access": "opencli", "limits": "-", "dates": "-", "why": BLOCKED_CHANNELS["instagram"]},
-    "linkedin": {"lead_use": "blocked", "auth": "`agent-reach login linkedin` (browser session); "
-                 "public-web reads linkedin.com/jobs pages", "access": "opencli / public-web",
+    "linkedin": {"lead_use": "not_applicable", "auth": "public posts require no sign-in",
+                 "access": "dedicated channel searches jobs; public posts use Agent-Reach web search",
                  "limits": "-", "dates": "-", "why": BLOCKED_CHANNELS["linkedin"]},
     "xiaohongshu": {"lead_use": "blocked", "auth": "`agent-reach login xiaohongshu` (browser session)",
                     "access": "opencli", "limits": "-", "dates": "-", "why": BLOCKED_CHANNELS["xiaohongshu"]},
@@ -154,7 +153,12 @@ def _agent_reach_status(src: dict, inv: dict) -> tuple[str, list[str]]:
         return "blocked", [str(exc)]
     if backend == "public-web" and not acts[action].get("public_web"):
         return "unsupported", [f"'{channel} {action}' has no public-web route in this Agent-Reach version"]
+    if backend == "opencli" and "opencli" not in acts[action].get("backends", []):
+        return "unsupported", [f"'{channel} {action}' has no OpenCLI route in this Agent-Reach version"]
     doc = inv["doctor"].get(channel) or {}
+    if backend == "opencli" and doc.get("status") in {"not_added", "needs_setup"}:
+        return "needs_setup", ["Open Sources & compliance and sign in to X through Agent-Reach.",
+                               *doc.get("problems", [])]
     # public-web routes run without `agent-reach add`; doctor's not_added is irrelevant for them
     if backend != "public-web" and doc.get("status") == "needs_setup":
         return "needs_setup", doc.get("problems") or [f"run `agent-reach add {channel}`"]
@@ -177,6 +181,14 @@ def lead_sources(settings: Settings, refresh: bool = False) -> dict:
             channel = o.get("channel", "web")
             used_channels.add(channel)
             info = CHANNEL_ASSESSMENT.get(channel, {})
+            if o.get("linkedin_posts"):
+                info = {"auth": "none", "access": "Agent-Reach web search scoped to public LinkedIn posts",
+                        "limits": "Coverage depends on the public index",
+                        "dates": "Decoded from the LinkedIn activity ID"}
+            elif channel == "twitter" and o.get("backend") == "opencli":
+                info = {**info, "auth": "Sign in to X in the Agent-Reach browser",
+                        "access": "Agent-Reach OpenCLI search on X",
+                        "limits": "Requires a local backend with an interactive desktop"}
             status, problems = _agent_reach_status(src, inv)
             entry.update(provider="agent_reach", channel=channel, action=o.get("action", "search"),
                          backend=o.get("backend"), status=status, problems=problems,
@@ -206,6 +218,7 @@ def lead_sources(settings: Settings, refresh: bool = False) -> dict:
     return {"agent_reach": {"installed": inv["installed"], "path": inv["path"], "version": inv["version"],
                             "error": inv["error"]},
             "sources": out, "other_agent_reach_channels": others,
-            "policy": {"allowed": {k: {"actions": sorted(v["actions"]), "backend": v["backend"], "why": v["why"]}
+            "policy": {"allowed": {k: {"actions": sorted(v["actions"]), "backend": v["backend"],
+                                       "alternate_backends": sorted(v.get("alternate_backends", ())), "why": v["why"]}
                                    for k, v in ALLOWED_CHANNELS.items()},
                        "blocked": BLOCKED_CHANNELS}}

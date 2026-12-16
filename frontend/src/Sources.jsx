@@ -4,10 +4,27 @@ import { api } from "./api.js";
 export default function Sources({ notify }) {
   const [d, setD] = useState(null);
   const [value, setValue] = useState("");
+  const [openingX, setOpeningX] = useState(false);
+  const [xMessage, setXMessage] = useState("");
+  const [xError, setXError] = useState("");
 
   useEffect(() => {
     api.sources().then(setD).catch((e) => notify(e.message, "error"));
   }, [notify]);
+
+  const openXLogin = async () => {
+    setOpeningX(true);
+    setXMessage("");
+    setXError("");
+    try {
+      await api.openXLogin();
+      setXMessage("Sign in to X in the Agent-Reach browser window. Then return to Lead review, re-check the sources and test X live search.");
+    } catch (err) {
+      setXError(err.message);
+    } finally {
+      setOpeningX(false);
+    }
+  };
 
   const suppress = async (e) => {
     e.preventDefault();
@@ -38,6 +55,23 @@ export default function Sources({ notify }) {
             not found — run <code>pip install -r requirements.txt</code> in the backend venv, then restart the API
           </>
         )}
+      </div>
+      <h3>Social lead sources</h3>
+      <div className="cols">
+        <div>
+          <h4>X / Twitter</h4>
+          <p>Connect an X account for live search. You enter your credentials and complete any verification on X in the Agent-Reach browser.</p>
+          <button type="button" onClick={openXLogin} disabled={!st.installed || openingX}>
+            {openingX ? "Opening Agent-Reach…" : "Sign in to X"}
+          </button>
+          {xMessage && <p role="status">{xMessage}</p>}
+          {xError && <p className="error" role="alert">{xError}</p>}
+          <p className="muted">X public search is also available without signing in. Results depend on the search index.</p>
+        </div>
+        <div>
+          <h4>LinkedIn</h4>
+          <p>Choose LinkedIn public posts in Lead review. Agent-Reach searches indexed LinkedIn posts for project requests. No account or API key is needed.</p>
+        </div>
       </div>
       <h3>Configured sources</h3>
       <table className="small">

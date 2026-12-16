@@ -17,10 +17,10 @@ A source may be set `enabled: true` in `backend/config/sources.yaml` only after 
 ## 2. Rejected sources
 | Source | Reason |
 |---|---|
-| LinkedIn (incl. Agent-Reach `linkedin jobs`) | Out of scope in the proposal; LinkedIn User Agreement prohibits scraping/automated access |
+| Agent-Reach `linkedin jobs` | Job listings are excluded. Public LinkedIn posts use the Agent-Reach web search index. |
 | Upwork, Fiverr | Out of scope in the proposal; terms prohibit automated access |
 | Agent-Reach `reddit` channel | Runs through a logged-in browser session (OpenCLI). Public posts are reached via the `web` channel instead (no login); the official OAuth collector remains as an alternative |
-| Agent-Reach `twitter`, `facebook`, `instagram` | Browser-session automation of personal accounts; platform terms prohibit automated collection |
+| Agent-Reach `facebook`, `instagram` browser routes | Browser-session collection is disabled |
 | Agent-Reach `xiaohongshu`, `boss`, `bilibili`, `v2ex`, `xueqiu`, `youtube`, `xiaoyuzhou` | Not relevant to the target market and/or login-based. Not reviewed, so blocked by default |
 
 ## 3. Agent-Reach channel assessment (v1.6.x)
@@ -31,15 +31,16 @@ Based on the project README ("Supported Platforms" and "Security" sections) and 
 | github | default | `gh api` → public REST API fallback | ✅ allowed (search, read). Note: `search` covers repositories only, so issue leads use the native collector |
 | web | default | Exa search; Jina Reader → Exa read | ✅ allowed (search, read) |
 | reddit | optional | OpenCLI in Agent-Reach's own browser with an imported reddit login | ⛔ blocked. Public posts are reached through `web search`/`web read` (the route the channel itself lists as `public_web`) |
-| linkedin | optional | Public job pages, or browser login for site search | ⛔ blocked — out of scope |
-| twitter / facebook / instagram | experimental | Browser login | ⛔ blocked |
+| linkedin | optional | Job-listing search and read | Disabled. Public posts use `web search`. |
+| twitter | experimental | Public index or browser search | Public index enabled. Live search requires the user to connect their account. |
+| facebook / instagram | experimental | Browser login | Browser routes disabled |
 | others | default/optional | Mixed | ⛔ blocked until reviewed |
 
 **Enforcement:** `backend/app/collectors/agent_reach.py` → `check_policy()` raises `PolicyViolation` before any process is spawned. It is covered by tests `test_policy_blocks_login_based_channels`, `test_agent_reach_client_never_spawns_for_blocked_channel` and `test_agent_reach_collector_config_cannot_enable_linkedin`.
 
 **Operational rules**
 * Install Agent-Reach **from GitHub**, not PyPI (the README warns that the PyPI package of the same name is a different project).
-* Do **not** run `agent-reach add reddit|linkedin|twitter…` or `agent-reach login …` on the pilot machine.
+* Use **Sources & compliance → Sign in to X** to opt in to the X browser route on the local desktop. Agent-Reach manages the session.
 * Keep the Exa/Jina free usage within their limits. On `RATE_LIMITED`, the run records the error and continues.
 
 
@@ -54,7 +55,7 @@ Based on the project README ("Supported Platforms" and "Security" sections) and 
 | Fiverr | none used | n/a | **No, manual** | No public API for gigs |
 | Freelancer.com | none used | n/a | **No, manual** | Official API exists (approved apps), but bid/message endpoints would be automated outreach; out of scope |
 
-No platform is scraped, no browser session is automated, and no message or bid is sent automatically.
+The publishing integrations use the APIs and manual steps listed above.
 
 
 ## Agent-Reach routes (updated 2026-12-12, Agent-Reach v1.6.1)
@@ -63,7 +64,9 @@ No platform is scraped, no browser session is automated, and no message or bid i
 |---|---|---|---|---|
 | `ar_web_dev_partner` | `web search` + `web read` | Exa (search), Jina Reader (reads the result page) | none | Enabled |
 | `ar_v2ex_outsourcing` | `v2ex node outsourcing` | V2EX public JSON API | none | Enabled |
-| `ar_twitter_public` | `twitter search --backend public-web` | No: Exa index only | none (opencli backend blocked) | Enabled; often empty |
+| `ar_twitter_public` | `twitter search --backend public-web` | Exa index only | none | Enabled; often empty |
+| `ar_twitter_live` | `twitter search --backend opencli` | X website through Agent-Reach | User signs in through the local dashboard | Manual selection |
+| `ar_linkedin_posts` | `web search` scoped to LinkedIn posts | Exa index only | none | Enabled |
 | `ar_reddit_public` | `reddit search --backend public-web` | No: Exa index only | none (opencli backend blocked) | Off by default: index dates only -> rejected |
 | `ar_facebook_public` | `facebook search --backend public-web` | No: Exa index only | none (opencli backend blocked) | Off by default: index dates only -> rejected |
 | linkedin, instagram, xiaohongshu, boss | — | — | browser session | **Blocked in code** |

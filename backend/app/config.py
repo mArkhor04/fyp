@@ -67,7 +67,6 @@ class Settings(BaseSettings):
     qualify_threshold: float = 0.6  # weighted score >= 60/100 (and evidence verified) => "qualified"
     uncertain_threshold: float = 0.4  # 40..59, or ambiguous intent => "uncertain"
     min_confidence: float = 0.6       # LLM confidence below this => "uncertain", never "qualified"
-    accept_employment_jobs: bool = False  # treat employee job ads as leads (default: no)
 
     # Agency profile used by the scoring rubric
     agency_services: str = (

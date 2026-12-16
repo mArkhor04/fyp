@@ -74,6 +74,9 @@ EMPLOYMENT = re.compile(r"\b(?:full[- ]?time|fte|salary|benefits|401k|equity|pto
                         r"join our team)\b", re.I)
 CONTRACT = re.compile(r"\b(?:contract(?:or)?|freelanc\w*|project[- ]based|fixed[- ]price|outsourc\w*|agency|"
                       r"one[- ]off|gig|per project|milestone)\b", re.I)
+STAFFING = re.compile(
+    r"\b(?:contract[- ]to[- ]hire|staff augmentation|job opening|job description|"
+    r"(?:employee|part[- ]?time|full[- ]?time|contract)\b[^.!?\n]{0,50}\b(?:role|position|vacancy|internship))\b", re.I)
 
 CATEGORY_PATTERNS = [
     ("AI Development", r"\b(?:ai|llm|gpt|chatbot|chat bot|rag|genai|generative ai|openai)\b"),
@@ -140,7 +143,7 @@ def classify(lead: dict) -> dict:
     suggestive = _first(SEEKER_SUGGESTIVE, text)
     hn_hiring_thread = extra.get("thread_kind") in ("who_is_hiring", "freelancer")
     contract = bool(CONTRACT.search(text))
-    employment = bool(EMPLOYMENT.search(text)) and not contract
+    employment = bool(STAFFING.search(text)) or (bool(EMPLOYMENT.search(text)) and not contract)
 
     category = next((c for c, rx in _CATS if rx.search(text)), "None")
     non_tech = bool(NON_TECH.search(text)) and category == "None"
@@ -208,8 +211,7 @@ def score(lead: dict, recency: RecencyResult | None = None, settings=None) -> Sc
     a = finalize(classify(lead), lead, recency, scorer=BACKEND,
                  qualify_threshold=getattr(settings, "qualify_threshold", 0.6),
                  uncertain_threshold=getattr(settings, "uncertain_threshold", 0.4),
-                 min_confidence=getattr(settings, "min_confidence", 0.6),
-                 accept_employment_jobs=getattr(settings, "accept_employment_jobs", False))
+                 min_confidence=getattr(settings, "min_confidence", 0.6))
     return to_score(a, BACKEND)
 
 

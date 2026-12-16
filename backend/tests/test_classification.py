@@ -162,10 +162,22 @@ def test_non_technical_request_is_zero():
     assert a.relevance_score == 0 and a.decision == "rejected"
 
 
-def test_employment_job_rejected_unless_configured():
-    raw = {**GOOD, "intent": "hiring_employee", "lead_type": "employment_job"}
-    assert fin(raw).decision == "rejected"
-    assert fin(raw, accept_employment_jobs=True).decision == "qualified"
+@pytest.mark.parametrize("classification", [
+    {"intent": "hiring_employee"}, {"lead_type": "employment_job"}, {"author_role": "employer"},
+])
+def test_employment_job_scores_zero(classification):
+    assessment = fin({**GOOD, **classification})
+    assert assessment.decision == "rejected" and assessment.relevance_score == 0
+    assert assessment.lead_type == "employment_job"
+
+
+def test_heuristic_distinguishes_contract_staffing_from_scoped_remote_work():
+    vacancy = _h("We're hiring a developer for a part-time remote React contract position. "
+                 "Build a web app for our clinic. Budget $5k.")
+    project = _h("We need a freelancer to build an online booking web app for our clinic. "
+                 "Budget $5k, remote and part-time are fine. Email us.")
+    assert vacancy["lead_type"] == "employment_job" and vacancy["relevance_score"] == 0
+    assert project["lead_type"] == "project_request" and project["decision"] == "qualified"
 
 
 def test_ambiguous_or_low_confidence_is_uncertain():
