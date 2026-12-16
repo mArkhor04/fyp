@@ -156,11 +156,70 @@ skipped, failed).
 
 ## 5. Measured on real LinkedIn posts
 
-RESULTS_PLACEHOLDER
+114 real public LinkedIn posts were collected through Agent-Reach on 2026-12-16 with five searches,
+including the noisier ones from your `ar_linkedin_posts` source. Both runs used the same model
+(`openai/gpt-oss-120b`) and batch size (5), with no cache.
+
+| | Before (old pipeline) | After (two-stage) | Change |
+|---|---:|---:|---:|
+| Posts sent to Groq | 112 of 114 | 88 of 114 | −21% |
+| Groq requests | 25 | 18 | −28% |
+| Input tokens | 62,324 | 40,049 | −36% |
+| Total tokens | 80,361 | 54,910 | **−32%** |
+| Time | 562 s | 344 s | −39% |
+| Groq-positive posts (qualified + uncertain) | 85 | 83 | |
+| **Groq-positive posts dropped by the heuristic filter** | | **0** | |
+
+Input tokens fell more than the number of posts because the LinkedIn author headline and links are no
+longer sent.
+
+**The two posts that differ were sent to Groq in both runs;** Groq judged them differently on the
+cleaner text:
+- *"Looking for Agency & Sales Partners for AI / IT Projects"* is in fact a seller looking for people
+  who bring it projects on commission. Groq now rejects it, which is more accurate.
+- *"Can anyone recommend a good freelance agent builder?"* is a referral on someone else's behalf.
+  It changed from `uncertain` to `rejected`.
+
+**Threshold sweep** on the same posts, judged against Groq's verdicts:
+
+| Threshold | Pass the filter | Groq-positive posts lost | Sent but rejected by Groq |
+|---|---:|---:|---:|
+| 25–35 | 88 | 0 | 3 |
+| 40 | 87 | 1 | 3 |
+| 45 | 86 | 1 | 2 |
+| 50 | 83 | 3 | 1 |
+
+35 is the highest threshold that loses no lead.
+
+**What the filter removed** (the 17 filtered among the 99 stored posts):
+- agency launch announcements ("Introducing Aigency…", "I'm launching an AI Automation Agency!",
+  "I quit my job to start an AI automation agency");
+- vendor posts ("We build AI agents and automations for businesses…", "Your business doesn't need
+  more software…");
+- founder updates;
+- white-label reseller offers;
+- service advertisements ("currently taking on new projects").
+
+**In the real UI (browser), on the same posts:**
+- **First "Score new":** 99 evaluated by heuristics; 17 filtered; 82 eligible; 82 scored by Groq in
+  17 requests (50,189 tokens); 0 failed.
+- **Second "Score new":** 0 posts to process and **0 new requests**.
+- **"Score anyway" on a filtered agency announcement:** Groq agreed (0/100, general discussion).
+
+**Caveat:** these searches were aimed at hiring posts, so most results were genuine leads. With broader
+or noisier queries the filter removes a larger share and saves correspondingly more.
+
+**Earlier pattern fixes.** The first version of the filter dropped 7 of Groq's 85 positives. Each miss
+was examined and fixed:
+- "looking for someone who can work with me" had been read as a job hunt;
+- a "Channel Partner CRM" product name had triggered the partner penalty;
+- long phrases such as "looking for a custom AI agent making agency" had not matched;
+- "AI Agent Builders" and "Expert Wanted" had not been recognized;
+- white-label wording in a *buyer's* post had been penalized.
 
 ## 6. Tests
 
-`python -m pytest -q` in `backend`: **255 passed** (24 new in `tests/test_two_stage.py`). They cover:
+`python -m pytest -q` in `backend`: **256 passed** (25 new in `tests/test_two_stage.py`). They cover:
 - genuine requests passing, including different wordings;
 - sellers, partner calls, job ads, discussions, `#OpenToWork` and irrelevant posts being filtered;
 - topic keywords alone not scoring high;

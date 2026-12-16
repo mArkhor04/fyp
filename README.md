@@ -21,6 +21,8 @@ Progress report: `docs/06-progress-report-nov-2026.md`.
 
 **Dec 2026 (3)**: individual post scoring, LinkedIn posts via the Exa API with your own key, and live progress for collection and scoring runs: `docs/09-post-scoring-linkedin-progress.md`.
 
+**Dec 2026 (4)**: two-stage scoring — a heuristic filter decides which posts are worth sending to Groq (on real LinkedIn posts: −32% tokens, no lost leads): `docs/10-two-stage-scoring.md`.
+
 > **Groq key goes in `backend/.env`, not `.env.example`.** The backend never reads `.env.example`.
 
 ## Layout
@@ -37,7 +39,7 @@ backend/
     api/routes.py REST API · scheduler.py · demo.py · main.py
   config/sources.yaml   which sources run
   scripts/        run_once, audit_leads, eval_scoring, classify_text, facebook_token
-  tests/          231 offline tests (pytest + mongomock + respx)
+  tests/          256 offline tests (pytest + mongomock + respx)
 frontend/         React (Vite) review dashboard
 docs/             SRS, literature review, design, data policy, compliance register, progress report
 docker-compose.yml  MongoDB (the LLM is the hosted Groq API)
