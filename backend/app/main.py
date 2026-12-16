@@ -19,6 +19,11 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 async def lifespan(app: FastAPI):
     s = get_settings()
     db = get_db()  # connect + ensure indexes at startup
+    from .pipeline.progress import mark_interrupted
+
+    stale = mark_interrupted(db)  # runs cut off by a previous shutdown
+    if stale:
+        logging.getLogger(__name__).warning("%s run(s) were interrupted by the last shutdown", stale)
     if s.demo_seed:
         from .demo import seed
         from .scoring.service import score_pending

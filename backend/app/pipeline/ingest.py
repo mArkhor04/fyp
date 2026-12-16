@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 from pymongo.errors import DuplicateKeyError
 
@@ -16,6 +16,7 @@ from . import suppression
 from .contacts import extract_emails, extract_websites
 from .dedup import NearDupIndex, fingerprint, simhash, to_signed64
 from .normalize import canonical_url, detect_remote, extract_keywords, guess_company
+from .progress import Progress, progress_for
 from .recency import RecencyReason, TimeWindow, check_recency
 
 log = logging.getLogger(__name__)
@@ -76,7 +77,8 @@ def _reject(db, raw: RawItem, reason: str, now: datetime, detail: str = "") -> N
 
 def process_items(db, settings: Settings, items: Iterable[RawItem], stats: SourceStats,
                   index: NearDupIndex, now: Optional[datetime] = None,
-                  near_dedup: bool = True, window: Optional[TimeWindow] = None, **_ignored) -> None:
+                  near_dedup: bool = True, window: Optional[TimeWindow] = None,
+                  on_item: Optional[Callable[[SourceStats], None]] = None, **_ignored) -> None:
     """Normalise, filter, de-duplicate and store. The recency gate runs here,
     before anything is stored or sent to the LLM; there is no "allow undated"
     escape hatch any more."""
@@ -84,6 +86,8 @@ def process_items(db, settings: Settings, items: Iterable[RawItem], stats: Sourc
     window = window or TimeWindow.last_days(settings.recency_days)
     for raw in items:
         stats.fetched += 1
+        if on_item is not None:
+            on_item(stats)
         db.raw_items.insert_one({"source": raw.source, "source_id": raw.source_id,
                                  "fetched_at": now, "item": raw.model_dump(mode="json")})
 
@@ -192,37 +196,98 @@ def process_items(db, settings: Settings, items: Iterable[RawItem], stats: Sourc
         stats.inserted += 1
 
 
+def _source_label(settings: Settings, name: str) -> str:
+    try:
+        from ..collectors import load_sources
+
+        return next((src.get("label") or name for src in load_sources(settings.sources_file)
+                     if src["name"] == name), name)
+    except Exception:
+        return name
+
+
 def run_collection(db, settings: Settings, only: list[str] | None = None,
                    collectors: list[Collector] | None = None, window: Optional[TimeWindow] = None,
-                   run_id=None) -> RunReport:
+                   run_id=None, progress: Optional[Progress] = None) -> RunReport:
     """Collect from the selected sources (`only`; None = sources enabled in sources.yaml)
     within `window` (None = last RECENCY_DAYS). Every source is attempted on its own:
-    an unknown, blocked or failing source is reported, never fatal for the others."""
+    an unknown, blocked or failing source is reported, never fatal for the others.
+
+    `progress` receives an event at every real step (see pipeline.progress)."""
+    progress = progress or progress_for(db, run_id)
     window = window or TimeWindow.last_days(settings.recency_days)
+    progress.event("init", f"Initializing lead collection (posts published in the {window.describe()})")
     report = RunReport(started_at=datetime.now(timezone.utc))
     index = NearDupIndex.from_db(db, report.started_at - timedelta(days=max(settings.recency_days, 30) * 2))
     if collectors is None:
+        progress.event("sources", "Loading selected sources")
         collectors, problems = build_collectors_checked(settings, only)
         for name, problem in problems.items():
             report.sources.setdefault(name, SourceStats()).error = problem
             log.warning("source %s not collected: %s", name, problem)
-    for c in collectors:
+            progress.event("sources", f"{_source_label(settings, name)} cannot run: {problem}",
+                           source=name, level="warning")
+    labels = {c.name: _source_label(settings, c.name) for c in collectors}
+    progress.event("sources", f"{len(collectors)} source(s) to collect: " + (", ".join(labels.values()) or "none"),
+                   current=0, total=len(collectors))
+    if any(c.kind == "agent_reach" for c in collectors):
+        from ..collectors.agent_reach import AgentReachClient
+
+        client = AgentReachClient(settings.agent_reach_bin, settings.agent_reach_timeout)
+        path = client.path()
+        progress.event("agent_reach", f"Connecting to Agent-Reach ({path})" if path else
+                       "Agent-Reach is not installed - its sources will fail",
+                       level="info" if path else "error")
+    total = len(collectors)
+    for i, c in enumerate(collectors, 1):
         stats = report.sources.setdefault(c.name, SourceStats())
         c.window = window
+        label = labels[c.name]
+        progress.event("collecting", f"Collecting posts from {label} ({i}/{total})",
+                       current=i - 1, total=total, source=c.name)
+        progress.position("collecting", i - 1, total, c.name, force=True, items_fetched=0, source_label=label)
+
+        def tick(st: SourceStats, _label=label, _name=c.name, _i=i) -> None:
+            progress.position("collecting", _i - 1, total, _name, items_fetched=st.fetched, items_saved=st.inserted,
+                              source_label=_label)
+
         try:
             if "allow_undated" in c.options:
                 log.warning("source %s: option allow_undated is no longer supported; undated "
                             "items are always rejected", c.name)
             process_items(db, settings, c.collect(), stats, index, window=window,
-                          near_dedup=bool(c.options.get("near_dedup", True)))
+                          near_dedup=bool(c.options.get("near_dedup", True)), on_item=tick)
         except CollectorError as exc:
             stats.error = str(exc)
             log.warning("source %s failed: %s", c.name, exc)
         except Exception as exc:  # keep other sources running
             stats.error = f"{type(exc).__name__}: {exc}"
             log.exception("source %s crashed", c.name)
+        dups = stats.dup_same_item + stats.dup_exact + stats.dup_near + stats.dup_url
+        if stats.error:
+            progress.event("collecting", f"{label} failed after {stats.fetched} post(s): {stats.error}",
+                           current=i, total=total, source=c.name, level="error")
+        else:
+            progress.event("collecting", f"{label} finished: {stats.fetched} post(s) collected",
+                           current=i, total=total, source=c.name)
+        if stats.fetched:
+            progress.event("processing",
+                           f"{label}: normalized {stats.fetched} post(s) - {dups} duplicate(s) removed, "
+                           f"{stats.stale + stats.future_dated} outside the time window, "
+                           f"{stats.undated} without a trustworthy publication date, "
+                           f"{stats.inserted} new lead(s) saved",
+                           current=i, total=total, source=c.name)
     report.finished_at = datetime.now(timezone.utc)
-    log.info("collection totals (%s): %s", window.describe(), report.totals())
+    t = report.totals()
+    log.info("collection totals (%s): %s", window.describe(), t)
+    dup_total = sum(t.get(k, 0) for k in ("dup_same_item", "dup_exact", "dup_near", "dup_url"))
+    failed = [labels.get(k, k) for k, v in report.sources.items() if v.error]
+    progress.event("collected",
+                   f"Collection completed: {t.get('fetched', 0)} post(s) collected, {dup_total} duplicate(s) "
+                   f"removed, {t.get('stale', 0) + t.get('future_dated', 0) + t.get('undated', 0)} rejected by "
+                   f"the recency filter, {t.get('inserted', 0)} new lead(s) saved"
+                   + (f"; failed: {', '.join(failed)}" if failed else ""),
+                   current=total, total=total, level="warning" if failed else "info")
     doc = {**report.to_doc(), "window": window.to_dict(), "window_label": window.describe(),
            "selected_sources": only}
     if run_id is not None:

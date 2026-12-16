@@ -30,7 +30,9 @@ export const api = {
     req(`/api/lead-sources/${encodeURIComponent(id)}/test?${new URLSearchParams(clean(windowParams))}`, { method: "POST" }),
   runPipeline: (sources, windowParams) =>
     req("/api/pipeline/run", { method: "POST", body: JSON.stringify({ sources, ...windowParams }) }),
-  run: (id) => req(`/api/runs/${id}`),
+  run: (id, after = 0) => req(`/api/runs/${id}?after=${after}`),
+  activeRun: () => req("/api/runs/active"),
+  postScore: (id, force = false) => req(`/api/leads/${id}/post-score?force=${force}`, { method: "POST" }),
   llmHealth: () => req("/api/llm/health", { method: "POST" }),
   llmUsage: (days = 30) => req(`/api/llm/usage?days=${days}`),
   collect: () => req("/api/collect", { method: "POST" }),

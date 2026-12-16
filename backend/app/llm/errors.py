@@ -57,3 +57,12 @@ class LLMUnavailable(LLMError):
 
 class LLMInvalidResponse(LLMError):
     """The model answered, but not with usable JSON / the expected schema."""
+
+
+class LLMRequestTooLarge(LLMError):
+    """The request can never fit the model's per-minute limit (e.g. 'Request too large ... output tokens
+    per minute (OTPM): Limit 1000, Requested 2050'). Retrying the same request is pointless; send less."""
+
+    def __init__(self, message: str, limit: int | None = None, requested: int | None = None, kind: str = ""):
+        super().__init__(message)
+        self.limit, self.requested, self.kind = limit, requested, kind

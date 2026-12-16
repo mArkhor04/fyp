@@ -8,6 +8,7 @@ from .errors import (
     LLMNotConfigured,
     LLMQuotaExceeded,
     LLMRateLimited,
+    LLMRequestTooLarge,
     LLMTimeout,
     LLMUnavailable,
 )
@@ -16,4 +17,5 @@ from .groq_client import GroqLLM, parse_json_object
 __all__ = [
     "GroqLLM", "parse_json_object", "LLMError", "LLMAuthError", "LLMInvalidResponse",
     "LLMNotConfigured", "LLMRateLimited", "LLMTimeout", "LLMUnavailable", "LLMModelNotFound", "LLMQuotaExceeded",
+    "LLMRequestTooLarge",
 ]

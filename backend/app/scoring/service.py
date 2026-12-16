@@ -37,9 +37,10 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from ..config import Settings
-from ..llm import GroqLLM, LLMError, LLMInvalidResponse, LLMNotConfigured
+from ..llm import GroqLLM, LLMError, LLMInvalidResponse, LLMNotConfigured, LLMRequestTooLarge
 from ..llm.usage import UsageTracker
 from ..models import LeadStatus
+from ..pipeline.progress import Progress, progress_for
 from ..pipeline.recency import RecencyResult, TimeWindow, check_recency
 from . import heuristic
 from .assessment import finalize
@@ -147,7 +148,11 @@ def make_scorer(db, settings: Settings) -> GroqScorer:
 
 def score_pending(db, settings: Settings, limit: int = 200, rescore: bool = False,
                   llm: GroqScorer | None = None, now: Optional[datetime] = None,
-                  window: Optional[TimeWindow] = None, run_id=None) -> dict:
+                  window: Optional[TimeWindow] = None, run_id=None,
+                  progress: Optional[Progress] = None) -> dict:
+    """Score pending leads. `progress` receives an event at every real step."""
+    progress = progress or progress_for(db, run_id)
+    progress.event("score_init", "Initializing lead scoring" + (" (re-scoring all leads)" if rescore else ""))
     q: dict = {} if rescore else {"score": None}
     q["status"] = {"$nin": FINAL_STATUSES}
 
@@ -156,6 +161,8 @@ def score_pending(db, settings: Settings, limit: int = 200, rescore: bool = Fals
     groq_ready = scorer.available()
     skipped_reason = None
     if mode == "llm" and not groq_ready:
+        progress.event("score_init", "Groq is not configured: GROQ_API_KEY is missing in backend/.env",
+                       level="error")
         raise LLMNotConfigured("SCORING_BACKEND=llm but GROQ_API_KEY is not set in backend/.env "
                                "(.env.example is only a template and is never loaded)")
     use_llm = mode in ("llm", "auto") and groq_ready
@@ -188,7 +195,14 @@ def score_pending(db, settings: Settings, limit: int = 200, rescore: bool = Fals
 
     # ---- phase 1: deterministic gates and cache --------------------------------------
     to_groq: list[tuple[dict, RecencyResult, str]] = []
-    for lead in list(db.leads.find(q).sort("collected_at", -1).limit(limit)):
+    pending = list(db.leads.find(q).sort("collected_at", -1).limit(limit))
+    progress.event("score_fetch", f"Retrieved {len(pending)} {'lead(s)' if rescore else 'unscored lead(s)'}",
+                   current=0, total=len(pending))
+    if pending:
+        progress.event("score_prepare", "Preparing posts: checking publication dates, rules and earlier results",
+                       current=0, total=len(pending))
+    for n, lead in enumerate(pending, 1):
+        progress.position("score_prepare", n, len(pending))
         rec = lead_recency(lead, settings, now, None if lead.get("collection_window") else window)
         if not rec.valid:
             save(lead, _gate_score(lead, rec, settings, "recency-gate"), rec)
@@ -214,6 +228,17 @@ def score_pending(db, settings: Settings, limit: int = 200, rescore: bool = Fals
             continue
         to_groq.append((lead, rec, key))
 
+    if pending:
+        progress.event(
+            "score_filter",
+            f"Filtered without AI: {done['expired']} outside the time window, {done['prefiltered']} job seeker / "
+            f"non-hiring post(s) rejected by rules, {done['cache_hits']} reused from earlier Groq results"
+            + (f", {done['heuristic']} scored by the rule-based scorer" if not use_llm and done["heuristic"] else "")
+            + f" - {len(to_groq)} post(s) need Groq",
+            current=len(pending) - len(to_groq), total=len(pending))
+    if skipped_reason:
+        progress.event("score_filter", skipped_reason, level="warning")
+
     # ---- phase 2: Groq, batched ------------------------------------------------------------
     def remember(key: str, raw: dict) -> None:
         db.llm_cache.update_one({"key": key}, {"$set": {"key": key, "raw": raw, "model": scorer.model,
@@ -229,14 +254,30 @@ def score_pending(db, settings: Settings, limit: int = 200, rescore: bool = Fals
         done["heuristic"] += 1
 
     leads_by_id = {id(x[0]): x for x in to_groq}
-    for batch in scorer.batches([x[0] for x in to_groq]):
+    batches = list(scorer.batches([x[0] for x in to_groq]))
+    n_groq, handled = len(to_groq), 0
+    for b, batch in enumerate(batches, 1):
         if llm_error:
             done["deferred"] += len(batch)
             continue
         items = [leads_by_id[id(lead)] for lead in batch]
+        progress.event("score_groq", f"Sending batch {b}/{len(batches)} to Groq ({len(batch)} post(s), "
+                                     f"{handled}/{n_groq} analysed so far)", current=handled, total=n_groq)
         try:
             done["groq_requests"] += 1
             raws = scorer.classify_batch(batch)
+        except LLMRequestTooLarge as exc:
+            if len(batch) == 1:
+                llm_error = f"{type(exc).__name__}: {exc}"
+                done["deferred"] += 1
+                progress.event("score_groq", f"A single post is too large for {scorer.model}'s per-minute limit "
+                                             f"({exc.kind} {exc.limit}); scoring stopped", level="error",
+                               current=handled, total=n_groq)
+                continue
+            raws = [None] * len(batch)  # the per-post retry below sends them one at a time
+            progress.event("score_groq", f"Batch {b}/{len(batches)} is too large for {scorer.model} "
+                                         f"({exc.kind} limit {exc.limit} per minute): scoring its {len(batch)} "
+                                         "posts one at a time", level="warning", current=handled, total=n_groq)
         except LLMInvalidResponse as exc:
             raws = [None] * len(batch)
             if len(batch) == 1:
@@ -246,7 +287,12 @@ def score_pending(db, settings: Settings, limit: int = 200, rescore: bool = Fals
             llm_error = f"{type(exc).__name__}: {exc}"
             log.error("Groq scoring paused for this run (%s); remaining leads stay pending", llm_error)
             done["deferred"] += len(batch)
+            progress.event("score_groq", f"Groq stopped answering: {llm_error[:300]}. The remaining "
+                                         f"{n_groq - handled} post(s) stay unscored and are retried next time",
+                           current=handled, total=n_groq, level="error")
             continue
+        progress.event("score_results", f"Processing results of batch {b}/{len(batches)} and updating the database",
+                       current=handled, total=n_groq)
         for (lead, rec, key), raw in zip(items, raws):
             if raw is None and llm_error is None:
                 try:  # missing from the batch answer: one retry on its own
@@ -264,6 +310,11 @@ def score_pending(db, settings: Settings, limit: int = 200, rescore: bool = Fals
             remember(key, raw)
             save(lead, scorer.finalize(raw, lead, rec), rec)
             done["llm"] += 1
+        handled += len(batch)
+        progress.position("score_results", handled, n_groq)
+        if llm_error:
+            progress.event("score_groq", f"Groq stopped answering: {llm_error[:300]}", level="error",
+                           current=handled, total=n_groq)
 
     done["expired_existing"] = expire_stale(db, settings, now)
     run = {"kind": "score", "started_at": started, "finished_at": datetime.now(timezone.utc), "totals": done,
@@ -276,4 +327,13 @@ def score_pending(db, settings: Settings, limit: int = 200, rescore: bool = Fals
         db.runs.update_one({"_id": run_id}, {"$set": {"score": run}})
     db.runs.insert_one(run)
     log.info("scoring totals: %s", done)
+    progress.event(
+        "score_done",
+        f"Scoring completed: {done['scored']} lead(s) scored ({done['llm']} by Groq in {done['groq_requests']} "
+        f"request(s), {done['cache_hits']} from cache, {done['prefiltered'] + done['expired']} by rules) - "
+        f"{done['qualified']} qualified, {done['uncertain']} uncertain, {done['rejected']} rejected"
+        + (f"; {done['deferred']} left unscored because Groq stopped" if done["deferred"] else "")
+        + (f"; {done['fallbacks']} fell back to the rule-based scorer" if done["fallbacks"] else ""),
+        current=done["scored"], total=done["scored"] + done["deferred"],
+        level="warning" if (llm_error or done["fallbacks"]) else "info")
     return done
