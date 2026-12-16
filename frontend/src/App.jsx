@@ -6,6 +6,7 @@ import Sources from "./Sources.jsx";
 import Publishing from "./Publishing.jsx";
 import CollectPanel from "./CollectPanel.jsx";
 import GroqPanel from "./GroqPanel.jsx";
+import RunProgress from "./RunProgress.jsx";
 import { loadWindow, saveWindow, windowParams, windowValid } from "./timeWindow.js";
 
 const TABS = [
@@ -22,6 +23,8 @@ export default function App() {
   const [toast, setToast] = useState(null);
   const [timeWindow, setTimeWindowState] = useState(loadWindow);
   const [reloadKey, setReloadKey] = useState(0);
+  const [runId, setRunId] = useState(null); // the collection/scoring run being shown
+  const [runActive, setRunActive] = useState(false);
   const setTimeWindow = (w) => {
     setTimeWindowState(w);
     saveWindow(w);
@@ -38,12 +41,33 @@ export default function App() {
     setTimeout(() => setToast(null), 3500);
   }, []);
 
-  const run = async (fn, label) => {
+  // Re-attach to a run that is still going (page reload, second tab)
+  const attachActive = useCallback(async () => {
     try {
-      await fn();
-      notify(`${label} started — refresh in a minute`);
+      const a = await api.activeRun();
+      if (a.active && a.run) {
+        setRunId(a.run.id);
+        setRunActive(true);
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    attachActive();
+  }, [attachActive]);
+
+  const startRun = (id) => {
+    setRunId(id);
+    setRunActive(true);
+  };
+
+  const scoreNew = async () => {
+    try {
+      const r = await api.score(false);
+      startRun(r.run_id);
     } catch (e) {
-      notify(`${label}: ${e.message}`, "error");
+      notify(`Scoring: ${e.message}`, "error");
+      if (/already running/i.test(e.message)) attachActive();
     }
   };
 
@@ -67,7 +91,9 @@ export default function App() {
             value={reviewer}
             onChange={(e) => setReviewer(e.target.value)}
           />
-          <button onClick={() => run(() => api.score(false), "Scoring")}>Score new</button>
+          <button onClick={scoreNew} disabled={runActive} title={runActive ? "A run is in progress" : "Score leads that have no score yet"}>
+            {runActive ? "Run in progress…" : "Score new"}
+          </button>
           <a className="btn ghost" href={api.exportUrl}>Export labels</a>
           <a className="btn ghost" href={api.leadsExportUrl(windowValid(timeWindow) ? windowParams(timeWindow) : {})}>
             Export leads
@@ -75,13 +101,26 @@ export default function App() {
         </div>
       </header>
       <main>
+        {runId && (
+          <RunProgress
+            runId={runId}
+            notify={notify}
+            onFinished={() => {
+              setRunActive(false);
+              setReloadKey((k) => k + 1);
+            }}
+            onClose={() => setRunId(null)}
+          />
+        )}
         {tab === "review" && (
           <>
             <CollectPanel
               timeWindow={timeWindow}
               setTimeWindow={setTimeWindow}
               notify={notify}
-              onRunFinished={() => setReloadKey((k) => k + 1)}
+              onRunStarted={startRun}
+              onRunConflict={attachActive}
+              runActive={runActive}
             />
             <LeadReview reviewer={reviewer} notify={notify} timeWindow={timeWindow} reloadKey={reloadKey} />
           </>

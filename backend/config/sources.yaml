@@ -99,6 +99,26 @@ sources:
         - "company request for proposal web development or app development"
         - "looking for a technical consultant or automation agency for a paid project"
 
+  - name: exa_linkedin_posts
+    label: "LinkedIn posts (Exa API, your key)"
+    description: "Public LinkedIn posts from Exa's index with your own EXA_API_KEY: date-filtered by Exa, up to 100 results per query. LinkedIn is not contacted; no LinkedIn login."
+    kind: exa_search
+    enabled: false            # select it in the dashboard once EXA_API_KEY is set
+    options:
+      include_domains: ["linkedin.com/posts"]
+      num_results: 25         # per query; Exa bills results above 10
+      max_characters: 3000
+      queries:
+        - "looking for a developer to build a website for our business"
+        - "we are looking for someone to build a mobile app for our startup"
+        - "looking for a freelancer or agency to develop custom software"
+        - "need an AI developer to build an AI agent or chatbot for our company"
+        - "looking for someone to automate our business processes with Python"
+        - "looking for a Power BI or dashboard developer for a project"
+        - "need a data analyst or data scientist for a short-term project"
+        - "seeking a development partner to build our MVP"
+        - "request for proposals website or app development project"
+
   - name: ar_reddit_public
     label: "Reddit (Agent-Reach public search)"
     description: "Search-index results for reddit.com/r/ without login. Only index dates are available, so the recency gate rejects these; use 'Reddit (official API)' for dated posts"

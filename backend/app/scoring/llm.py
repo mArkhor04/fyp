@@ -126,6 +126,11 @@ class GroqScorer:
     def batches(self, leads: list[dict]) -> Iterable[list[dict]]:
         """Group leads so each request stays under the size and token limits."""
         size = max(1, int(self.s.groq_batch_size))
+        from ..llm.groq_client import _Gate
+
+        cap = _Gate.output_cap.get(self.model)
+        if cap:  # the account's output-tokens-per-minute limit only fits this many posts per request
+            size = max(1, min(size, (cap - 300) // 350))
         budget = max(1000, int(self.s.groq_batch_max_input_tokens)) - est_tokens(self.system_prompt())
         cur, cur_tok = [], 0
         for lead in leads:

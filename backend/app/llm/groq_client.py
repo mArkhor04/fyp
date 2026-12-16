@@ -39,6 +39,7 @@ from .errors import (
     LLMNotConfigured,
     LLMQuotaExceeded,
     LLMRateLimited,
+    LLMRequestTooLarge,
     LLMTimeout,
     LLMUnavailable,
 )
@@ -46,6 +47,8 @@ from .errors import (
 log = logging.getLogger(__name__)
 
 _JSON_RE = re.compile(r"\{.*\}", re.S)
+_TOO_LARGE_RE = re.compile(r"request too large.*?\((?P<kind>[A-Z]+)\):\s*limit\s*(?P<limit>\d+),\s*requested\s*(?P<req>\d+)",
+                           re.I | re.S)
 _KEY_RE = re.compile(r"gsk_[A-Za-z0-9]{8,}")
 
 
@@ -89,6 +92,7 @@ class _Gate:
     slots_size = 0
     last_call = 0.0
     wait_until = 0.0  # monotonic time before which no call may start (rate-limit reset)
+    output_cap: dict = {}  # model -> largest max_completion_tokens the account's OTPM limit accepts
 
 
 class GroqLLM:
@@ -189,6 +193,9 @@ class GroqLLM:
             "temperature": self.s.groq_temperature if temperature is None else temperature,
             "max_completion_tokens": max_tokens or self.s.groq_max_tokens,
         }
+        cap = _Gate.output_cap.get(model)
+        if cap and kw["max_completion_tokens"] > cap:
+            kw["max_completion_tokens"] = cap  # learned from an earlier "request too large" answer
         if json_mode:
             kw["response_format"] = {"type": "json_object"}
         if self.s.groq_reasoning_effort and model.startswith("openai/gpt-oss"):
@@ -205,6 +212,15 @@ class GroqLLM:
             body = _msg(exc)
             ra = _retry_after(exc)
             call.update(status_code=429, **self._note_limits(_headers(exc)))
+            big = _TOO_LARGE_RE.search(body)
+            if big:
+                limit, req, kind = int(big.group("limit")), int(big.group("req")), big.group("kind").upper()
+                if kind in ("OTPM", "OTM"):
+                    with _Gate.lock:  # never ask this model for more output than the account allows
+                        _Gate.output_cap[model] = max(200, int(limit * 0.9))
+                raise self._fail(call, started, LLMRequestTooLarge(
+                    f"Groq: request too large for {model} ({kind} limit {limit}, requested {req}); "
+                    "sending smaller requests", limit, req, kind)) from exc
             if re.search(r"quota|spend|billing|credit", body, re.I) and not re.search(r"per minute|per day|TPM|RPM|TPD|RPD", body):
                 err: LLMError = LLMQuotaExceeded(f"Groq quota exhausted: {body}")
             else:

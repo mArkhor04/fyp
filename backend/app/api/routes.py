@@ -149,7 +149,33 @@ def get_lead(lead_id: str, db=Depends(get_db), s: Settings = Depends(get_setting
     if not doc:
         raise HTTPException(404, "lead not found")
     doc["recency_now"] = lead_recency(doc, s).as_dict()
+    from ..scoring.post_score import post_score_status
+    doc["post_score_status"] = post_score_status(doc, s)
     return jsonable(doc)
+
+
+@router.post("/leads/{lead_id}/post-score")
+def score_one_post(lead_id: str, force: bool = False, db=Depends(get_db), s: Settings = Depends(get_settings)):
+    """Individual post score (Groq, this post only). Reuses the stored result unless the post or
+    the analysis configuration changed, or force=true. Independent of the pipeline lead score."""
+    from ..llm import LLMNotConfigured
+    from ..scoring.post_score import score_post
+
+    lead = db.leads.find_one({"_id": _oid(lead_id)})
+    if not lead:
+        raise HTTPException(404, "lead not found")
+    tracker = UsageTracker(db)
+    llm = GroqLLM(s, usage_sink=tracker.record, budget_used=tracker.tokens_today)
+    if not llm.configured():
+        raise HTTPException(400, "GROQ_API_KEY is not set in backend/.env; post scoring needs Groq")
+    try:
+        result = score_post(db, s, lead, llm, force=force)
+    except LLMNotConfigured as exc:
+        raise HTTPException(400, str(exc))
+    except LLMError as exc:
+        code = 503 if getattr(exc, "transient", False) else 502
+        raise HTTPException(code, f"Groq could not score this post ({type(exc).__name__}): {exc}")
+    return jsonable({"lead_id": lead_id, "post_score": result})
 
 
 @router.post("/leads/{lead_id}/label")
@@ -179,9 +205,17 @@ def clear_label(lead_id: str, db=Depends(get_db), s: Settings = Depends(get_sett
     return {"ok": True, "status": new_status}
 
 
-def _locked(fn, *args, **kw):
+BUSY = "a collection or scoring job is already running"
+
+
+def _claim_job() -> None:
+    """Take the job lock in the request itself, so two clicks cannot start two jobs."""
     if not _job_lock.acquire(blocking=False):
-        return
+        raise HTTPException(409, BUSY)
+
+
+def _locked(fn, *args, **kw):
+    """Run a background job that already holds the job lock (see _claim_job); release it after."""
     try:
         fn(*args, **kw)
     except Exception:  # background task: make the failure visible in the log
@@ -194,8 +228,7 @@ def _locked(fn, *args, **kw):
 @router.post("/collect")
 def trigger_collect(bg: BackgroundTasks, sources: Optional[list[str]] = None,
                     db=Depends(get_db), s: Settings = Depends(get_settings)):
-    if _job_lock.locked():
-        raise HTTPException(409, "a collection or scoring job is already running")
+    _claim_job()
     bg.add_task(_locked, run_collection, db, s, sources)
     return {"ok": True, "message": "collection started"}
 
@@ -203,13 +236,41 @@ def trigger_collect(bg: BackgroundTasks, sources: Optional[list[str]] = None,
 @router.post("/score")
 def trigger_score(bg: BackgroundTasks, rescore: bool = False,
                   db=Depends(get_db), s: Settings = Depends(get_settings)):
-    if _job_lock.locked():
-        raise HTTPException(409, "a collection or scoring job is already running")
+    """'Score new': a tracked run. Poll GET /api/runs/{run_id} for live progress."""
     if s.scoring_backend == "llm" and not s.groq_api_key:
         raise HTTPException(400, "GROQ_API_KEY is not set in backend/.env (.env.example is never loaded); "
                                  "scoring would not run")
-    bg.add_task(_locked, score_pending, db, s, 500, rescore)
-    return {"ok": True, "message": "scoring started"}
+    _claim_job()
+    try:
+        run_id = db.runs.insert_one({"kind": "score_job", "status": "running", "stage": "queued",
+                                     "rescore": rescore, "started_at": datetime.now(timezone.utc),
+                                     "events": []}).inserted_id
+    except Exception:
+        _job_lock.release()
+        raise
+    bg.add_task(_locked, _score_job, db, s, run_id, rescore)
+    return {"ok": True, "message": "scoring started", "run_id": str(run_id)}
+
+
+def _score_job(db, s: Settings, run_id, rescore: bool) -> None:
+    from ..pipeline.progress import Progress
+
+    now = lambda: datetime.now(timezone.utc)  # noqa: E731
+    progress = Progress(db, run_id)
+    try:
+        totals = score_pending(db, s, limit=1000, rescore=rescore, run_id=run_id, progress=progress)
+        bad = totals.get("deferred") or totals.get("fallbacks")
+        db.runs.update_one({"_id": run_id}, {"$set": {"score_totals": totals, "stage": "done", "finished_at": now(),
+                                                     "status": "completed_with_errors" if bad else "completed"}})
+    except LLMError as exc:
+        db.runs.update_one({"_id": run_id}, {"$set": {"status": "failed", "stage": "done", "finished_at": now(),
+                                                     "score_error": f"{type(exc).__name__}: {exc}"}})
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).exception("scoring run failed")
+        progress.event("done", f"Scoring failed: {type(exc).__name__}: {exc}", level="error")
+        db.runs.update_one({"_id": run_id}, {"$set": {"status": "failed", "stage": "done", "finished_at": now(),
+                                                     "error": f"{type(exc).__name__}: {exc}"}})
 
 
 @router.get("/runs")
@@ -406,16 +467,18 @@ def test_lead_source(source_id: str, window: Optional[str] = None, hours: Option
 # ---- pipeline run: selected sources + time window -> collect -> Groq -> store -------------
 
 def _pipeline(db, s: Settings, run_id, sources: list[str], w: TimeWindow, score: bool) -> None:
+    from ..pipeline.progress import Progress
+
     now = lambda: datetime.now(timezone.utc)  # noqa: E731
+    progress = Progress(db, run_id)  # one sequence of events for the whole run
     try:
-        db.runs.update_one({"_id": run_id}, {"$set": {"stage": "collecting"}})
-        rep = run_collection(db, s, only=sources, window=w, run_id=run_id)
+        rep = run_collection(db, s, only=sources, window=w, run_id=run_id, progress=progress)
         update: dict[str, Any] = {"collect_totals": rep.totals(),
                                   "source_errors": {k: v.error for k, v in rep.sources.items() if v.error}}
         if score:
-            db.runs.update_one({"_id": run_id}, {"$set": {"stage": "scoring", **update}})
+            db.runs.update_one({"_id": run_id}, {"$set": update})
             try:
-                update["score_totals"] = score_pending(db, s, limit=1000, window=w, run_id=run_id)
+                update["score_totals"] = score_pending(db, s, limit=1000, window=w, run_id=run_id, progress=progress)
             except LLMError as exc:
                 update["score_error"] = f"{type(exc).__name__}: {exc}"
         status = "completed_with_errors" if (update.get("score_error") or update["source_errors"]) else "completed"
@@ -424,6 +487,7 @@ def _pipeline(db, s: Settings, run_id, sources: list[str], w: TimeWindow, score:
     except Exception as exc:
         import logging
         logging.getLogger(__name__).exception("pipeline run failed")
+        progress.event("done", f"Run failed: {type(exc).__name__}: {exc}", level="error")
         db.runs.update_one({"_id": run_id}, {"$set": {"status": "failed", "stage": "done",
                                                      "error": f"{type(exc).__name__}: {exc}",
                                                      "finished_at": now()}})
@@ -437,21 +501,35 @@ def run_pipeline(body: PipelineRunIn, bg: BackgroundTasks, db=Depends(get_db), s
     unknown = [x for x in body.sources if x not in known]
     if unknown:
         raise HTTPException(400, f"unknown source(s): {', '.join(unknown)}")
-    if _job_lock.locked():
-        raise HTTPException(409, "a collection or scoring job is already running")
-    run_id = db.runs.insert_one({"kind": "pipeline", "status": "running", "stage": "queued",
-                                 "sources": body.sources, "window": w.to_dict(), "window_label": w.describe(),
-                                 "started_at": datetime.now(timezone.utc)}).inserted_id
+    _claim_job()
+    try:
+        run_id = db.runs.insert_one({"kind": "pipeline", "status": "running", "stage": "queued",
+                                     "sources": body.sources, "window": w.to_dict(), "window_label": w.describe(),
+                                     "started_at": datetime.now(timezone.utc), "events": []}).inserted_id
+    except Exception:
+        _job_lock.release()
+        raise
     bg.add_task(_locked, _pipeline, db, s, run_id, body.sources, w, body.score)
     not_ready = {x: known[x]["status"] for x in body.sources if known[x]["status"] != "ready"}
     return {"ok": True, "run_id": str(run_id), "window": w.describe(), "not_ready": not_ready}
 
 
+@router.get("/runs/active")
+def active_run(db=Depends(get_db)):
+    """The collection/scoring run in progress, if any (so a reloaded page can resume showing it)."""
+    doc = db.runs.find_one({"status": "running", "kind": {"$in": ["pipeline", "score_job"]}},
+                           {"events": 0}, sort=[("started_at", -1)])
+    return jsonable({"active": doc is not None and _job_lock.locked(), "run": doc})
+
+
 @router.get("/runs/{run_id}")
-def get_run(run_id: str, db=Depends(get_db)):
+def get_run(run_id: str, after: int = Query(0, ge=0, description="only events with seq > after"),
+            db=Depends(get_db)):
+    """Run status + live progress. Pass ?after=<last seq seen> to receive only new events."""
     doc = db.runs.find_one({"_id": _oid(run_id)})
     if not doc:
         raise HTTPException(404, "run not found")
+    doc["events"] = [e for e in (doc.get("events") or []) if e.get("seq", 0) > after]
     return jsonable(doc)
 
 

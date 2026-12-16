@@ -28,6 +28,32 @@ function ScorePill({ score }) {
   );
 }
 
+const POST_FACTORS = [
+  ["hiring_intent", "Hiring intent"],
+  ["requirements_clarity", "Requirement clarity"],
+  ["scope_complexity", "Scope & complexity"],
+  ["budget_signal", "Budget / willingness to pay"],
+  ["urgency_timeline", "Urgency / timeline"],
+  ["service_match", "Matches our services"],
+];
+const CATEGORY_SHORT = {
+  client: "client",
+  job_seeker: "job seeker",
+  discussion: "discussion",
+  irrelevant: "irrelevant",
+  unclear: "unclear",
+};
+
+function PostPill({ ps }) {
+  const cls = ps.score >= 60 ? "hi" : ps.score >= 35 ? "mid" : "lo";
+  return (
+    <span className={`pill ${cls}`} title={`Individual post score · ${ps.category_label}\n${ps.explanation}`}>
+      {ps.score}
+      <small className="pill-cat">{CATEGORY_SHORT[ps.category] || ps.category}</small>
+    </span>
+  );
+}
+
 export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) {
   const [filters, setFilters] = useState({ status: "", source: "", q: "", labelled: "", sort: "score" });
   const [page, setPage] = useState(1);
@@ -36,6 +62,7 @@ export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) 
   const [detail, setDetail] = useState(null);
   const [loading, setLoading] = useState(false);
   const [sourceOptions, setSourceOptions] = useState([]);
+  const [scoringPost, setScoringPost] = useState(null); // lead id being scored individually
 
   // Source filter options: the sources that have stored leads, named from the source catalogue
   useEffect(() => {
@@ -142,6 +169,23 @@ export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) 
     }
   };
 
+  // Individual post score (Groq, this post only); independent of the pipeline lead score
+  const scorePost = async (lead, force = false) => {
+    if (scoringPost) return;
+    setScoringPost(lead.id);
+    try {
+      const r = await api.postScore(lead.id, force);
+      const ps = r.post_score;
+      setData((d) => ({ ...d, items: d.items.map((x) => (x.id === lead.id ? { ...x, post_score: ps } : x)) }));
+      setDetail((d) => (d && d.id === lead.id ? { ...d, post_score: ps, post_score_status: "current" } : d));
+      notify(ps.cached ? `Post score ${ps.score}/100 (stored result, no Groq call)` : `Post scored by Groq: ${ps.score}/100`);
+    } catch (e) {
+      notify(`Post scoring failed: ${e.message}`, "error");
+    } finally {
+      setScoringPost(null);
+    }
+  };
+
   const set = (k) => (e) => {
     setPage(1);
     setSel(0);
@@ -193,7 +237,8 @@ export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) 
         <table>
           <thead>
             <tr>
-              <th>Score</th>
+              <th title="Pipeline qualification score (bulk scoring)">Lead score</th>
+              <th title="Individual post score (Score post)">Post score</th>
               <th>Lead</th>
               <th>Source</th>
               <th>Posted</th>
@@ -206,6 +251,23 @@ export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) 
               <tr key={l.id} className={i === sel ? "sel" : ""} onClick={() => setSel(i)}>
                 <td>
                   <ScorePill score={l.score} />
+                </td>
+                <td>
+                  {l.post_score ? (
+                    <PostPill ps={l.post_score} />
+                  ) : (
+                    <button
+                      className="ghost tiny"
+                      disabled={!!scoringPost}
+                      title="Score this post individually with Groq"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        scorePost(l);
+                      }}
+                    >
+                      {scoringPost === l.id ? "…" : "Score"}
+                    </button>
+                  )}
                 </td>
                 <td className="title">
                   <div>{l.title}</div>
@@ -300,8 +362,15 @@ export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) 
                 </button>
               )}
             </div>
+            <PostScoreBox
+              detail={detail}
+              busy={scoringPost === detail.id}
+              disabled={!!scoringPost}
+              onScore={(force) => scorePost(detail, force)}
+            />
             {detail.score && (
               <div className="scorebox">
+                <div className="box-title">Lead score (pipeline qualification)</div>
                 <div>
                   <b>{Math.round(detail.score.value * 100)}</b> / 100 · <code>{detail.score.backend}</code>
                   {detail.baseline_score && detail.baseline_score.backend !== detail.score.backend && (
@@ -356,6 +425,66 @@ function Assessment({ a, recencyNow }) {
       </table>
       {a.rejection_reasons?.length > 0 && (
         <ul className="reasons">{a.rejection_reasons.map((r) => <li key={r}>{r}</li>)}</ul>
+      )}
+    </div>
+  );
+}
+function PostScoreBox({ detail, busy, disabled, onScore }) {
+  const ps = detail.post_score;
+  return (
+    <div className="scorebox postscore">
+      <div className="box-title">
+        Individual post score <span className="muted">(Groq, this post only)</span>
+      </div>
+      {!ps ? (
+        <>
+          <p className="muted small">
+            Rates how strong this post is as a project lead: hiring intent, requirement clarity, scope, budget,
+            urgency and fit with our services.
+          </p>
+          <button onClick={() => onScore(false)} disabled={disabled}>
+            {busy ? "Scoring…" : "Score post"}
+          </button>
+        </>
+      ) : (
+        <>
+          <div>
+            <b>{ps.score}</b> / 100 · <span className={`decision cat-${ps.category}`}>{ps.category_label}</span>
+            <button className="ghost tiny rescore" onClick={() => onScore(true)} disabled={disabled}
+                    title="Ask Groq again (uses one API request)">
+              {busy ? "Scoring…" : "Rescore"}
+            </button>
+          </div>
+          {detail.post_score_status === "stale" && (
+            <p className="error small">The post or the scoring configuration changed since this score — rescore it.</p>
+          )}
+          <p>{ps.explanation}</p>
+          {ps.hiring_evidence && <blockquote className="evidence">“{ps.hiring_evidence}”</blockquote>}
+          <table className="criteria">
+            <tbody>
+              {POST_FACTORS.map(([k, label]) => (
+                <tr key={k}>
+                  <td>{label}</td>
+                  <td>
+                    <div className="bar">
+                      <div style={{ width: `${((ps.factors?.[k] || 0) / (ps.factor_max?.[k] || 1)) * 100}%` }} />
+                    </div>
+                  </td>
+                  <td>
+                    {ps.factors?.[k] ?? 0}/{ps.factor_max?.[k]}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {ps.rule_notes?.length > 0 && (
+            <ul className="reasons">{ps.rule_notes.map((r) => <li key={r}>{r}</li>)}</ul>
+          )}
+          <p className="muted small">
+            {ps.model} · scored {new Date(ps.scored_at).toLocaleString()}
+            {ps.tokens ? ` · ${ps.tokens} tokens` : ""}
+          </p>
+        </>
       )}
     </div>
   );

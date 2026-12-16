@@ -22,14 +22,12 @@ function loadSelection() {
 }
 
 // Source picker (from GET /api/lead-sources), time window and "Run collection".
-export default function CollectPanel({ timeWindow, setTimeWindow, notify, onRunFinished }) {
+export default function CollectPanel({ timeWindow, setTimeWindow, notify, onRunStarted, onRunConflict, runActive }) {
   const [catalog, setCatalog] = useState(null);
   const [selected, setSelected] = useState(() => loadSelection());
   const [open, setOpen] = useState(false);
-  const [run, setRun] = useState(null);
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState({});
-  const poll = useRef(null);
   const boxRef = useRef(null);
 
   const loadCatalog = useCallback(
@@ -52,7 +50,6 @@ export default function CollectPanel({ timeWindow, setTimeWindow, notify, onRunF
 
   useEffect(() => {
     loadCatalog();
-    return () => clearInterval(poll.current);
   }, [loadCatalog]);
 
   useEffect(() => {
@@ -83,34 +80,14 @@ export default function CollectPanel({ timeWindow, setTimeWindow, notify, onRunF
     setBusy(true);
     try {
       const r = await api.runPipeline(sel, windowParams(timeWindow));
-      setRun({ _id: r.run_id, status: "running", stage: "queued", window_label: r.window });
-      clearInterval(poll.current);
-      poll.current = setInterval(async () => {
-        try {
-          const d = await api.run(r.run_id);
-          setRun(d);
-          if (d.status !== "running") {
-            clearInterval(poll.current);
-            setBusy(false);
-            const t = d.collect_totals || {};
-            notify(
-              d.status === "failed"
-                ? `Run failed: ${d.error}`
-                : `Run finished: ${t.fetched || 0} posts fetched, ${t.inserted || 0} new leads` +
-                    (d.score_error ? " — Groq analysis did not run (see panel)" : ""),
-              d.status === "completed" ? "info" : "error"
-            );
-            onRunFinished?.();
-          }
-        } catch (e) {
-          clearInterval(poll.current);
-          setBusy(false);
-          notify(`Lost track of the run: ${e.message}`, "error");
-        }
-      }, 2500);
+      const notReady = Object.keys(r.not_ready || {});
+      if (notReady.length) notify(`Not usable now and skipped: ${notReady.join(", ")}`, "error");
+      onRunStarted?.(r.run_id); // live progress is shown by the run panel
     } catch (e) {
-      setBusy(false);
       notify(e.message, "error");
+      if (/already running/i.test(e.message)) onRunConflict?.();
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -215,8 +192,12 @@ export default function CollectPanel({ timeWindow, setTimeWindow, notify, onRunF
             />
           </>
         )}
-        <button onClick={start} disabled={busy || !sel.length || !windowValid(timeWindow)}>
-          {busy ? "Running…" : "Run collection"}
+        <button
+          onClick={start}
+          disabled={busy || runActive || !sel.length || !windowValid(timeWindow)}
+          title={runActive ? "A collection or scoring run is in progress" : ""}
+        >
+          {busy ? "Starting…" : runActive ? "Run in progress…" : "Run collection"}
         </button>
       </div>
 
@@ -232,12 +213,11 @@ export default function CollectPanel({ timeWindow, setTimeWindow, notify, onRunF
         )}
       </div>
 
-      {run && <RunStatus run={run} />}
     </section>
   );
 }
 
-function RunStatus({ run }) {
+export function RunStatus({ run }) {
   const t = run.collect_totals || {};
   const s = run.score_totals || {};
   const srcs = run.collect?.sources || {};

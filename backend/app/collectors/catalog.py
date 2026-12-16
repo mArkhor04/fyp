@@ -77,6 +77,9 @@ CHANNEL_ASSESSMENT: dict[str, dict[str, str]] = {
 }
 
 NATIVE_INFO: dict[str, dict[str, str]] = {
+    "exa_search": {"label": "LinkedIn posts (Exa API)", "auth": "EXA_API_KEY (your own free Exa account)",
+                   "access": "Exa Search API, includeDomains linkedin.com/posts; LinkedIn is not contacted",
+                   "dates": "LinkedIn activity-id timestamp - accepted"},
     "hn_algolia": {"label": "Hacker News hiring threads", "auth": "none",
                    "access": "HN Algolia API (Agent-Reach has no Hacker News channel)",
                    "dates": "Comment creation time - accepted"},
@@ -125,6 +128,8 @@ def agent_reach_inventory(settings: Settings, client: Optional[AgentReachClient]
 
 def _native_status(src: dict, settings: Settings) -> tuple[str, list[str]]:
     kind = src["kind"]
+    if kind == "exa_search" and not settings.exa_api_key:
+        return "needs_credentials", ["set EXA_API_KEY in backend/.env (free key: dashboard.exa.ai)"]
     if kind == "reddit_api" and not (settings.reddit_client_id and settings.reddit_client_secret):
         return "needs_credentials", ["set REDDIT_CLIENT_ID and REDDIT_CLIENT_SECRET in backend/.env"]
     url = (src.get("options") or {}).get("url") or ""

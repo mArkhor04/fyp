@@ -9,6 +9,7 @@ import yaml
 from ..config import Settings
 from .agent_reach import AgentReachCollector
 from .base import Collector, CollectorError
+from .exa_search import ExaSearchCollector
 from .github_api import GitHubIssuesCollector
 from .hn_algolia import HNAlgoliaCollector
 from .reddit_api import RedditAPICollector
@@ -16,7 +17,7 @@ from .rss_feed import RSSCollector
 
 KINDS: dict[str, type[Collector]] = {
     c.kind: c
-    for c in (HNAlgoliaCollector, RedditAPICollector, GitHubIssuesCollector, RSSCollector, AgentReachCollector)
+    for c in (HNAlgoliaCollector, RedditAPICollector, GitHubIssuesCollector, RSSCollector, AgentReachCollector, ExaSearchCollector)
 }
 
 

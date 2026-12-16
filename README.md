@@ -19,6 +19,8 @@ Progress report: `docs/06-progress-report-nov-2026.md`.
 
 **Dec 2026 (2)**: Agent-Reach as the primary discovery engine, source picker and time filter in the dashboard, Groq health check and usage statistics, batching/caching, lead deletion. **Why Groq showed no usage, the Agent-Reach platform/credential guide and test results: `docs/08-agent-reach-groq-integration.md`.**
 
+**Dec 2026 (3)**: individual post scoring, LinkedIn posts via the Exa API with your own key, and live progress for collection and scoring runs: `docs/09-post-scoring-linkedin-progress.md`.
+
 > **Groq key goes in `backend/.env`, not `.env.example`.** The backend never reads `.env.example`.
 
 ## Layout
@@ -35,7 +37,7 @@ backend/
     api/routes.py REST API · scheduler.py · demo.py · main.py
   config/sources.yaml   which sources run
   scripts/        run_once, audit_leads, eval_scoring, classify_text, facebook_token
-  tests/          210 offline tests (pytest + mongomock + respx)
+  tests/          231 offline tests (pytest + mongomock + respx)
 frontend/         React (Vite) review dashboard
 docs/             SRS, literature review, design, data policy, compliance register, progress report
 docker-compose.yml  MongoDB (the LLM is the hosted Groq API)

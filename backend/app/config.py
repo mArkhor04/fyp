@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     # GitHub REST API (optional token raises the rate limit from 60 to 5000/h)
     github_token: str = ""
 
+    # Exa Search API with your own key (LinkedIn posts at volume; Agent-Reach's keyless Exa is rate-limited)
+    exa_api_key: str = ""
+    exa_base_url: str = "https://api.exa.ai"
+
     # Agent-Reach CLI (https://github.com/Panniantong/Agent-Reach)
     agent_reach_bin: str = "agent-reach"
     agent_reach_timeout: float = 90.0
