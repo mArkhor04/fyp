@@ -32,6 +32,9 @@ export const api = {
     req("/api/pipeline/run", { method: "POST", body: JSON.stringify({ sources, ...windowParams }) }),
   run: (id, after = 0) => req(`/api/runs/${id}?after=${after}`),
   activeRun: () => req("/api/runs/active"),
+  heuristicSettings: (preview) => req(`/api/settings/heuristic${preview !== undefined ? `?preview=${preview}` : ""}`),
+  saveHeuristicThreshold: (min_score) =>
+    req("/api/settings/heuristic", { method: "PUT", body: JSON.stringify({ min_score }) }),
   postScore: (id, force = false) => req(`/api/leads/${id}/post-score?force=${force}`, { method: "POST" }),
   llmHealth: () => req("/api/llm/health", { method: "POST" }),
   llmUsage: (days = 30) => req(`/api/llm/usage?days=${days}`),

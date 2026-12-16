@@ -82,10 +82,11 @@ def test_collection_progress_events_follow_real_execution(db, fake_sources):
     assert "nope cannot run: unknown source" in text
     assert "Collecting posts from Good platform (1/2)" in text
     assert "Good platform finished: 3 post(s) collected" in text
-    assert "1 duplicate(s) removed" in text and "2 new lead(s) saved" in text
+    assert "1 duplicate(s) removed" in text
+    assert "heuristic scoring of 2 new post(s) - 2 passed the threshold (35)" in text
     errors = [m for _, _, lvl, m in msgs if lvl == "error"]
     assert errors == ["Broken platform failed after 0 post(s): platform answered HTTP 503"]
-    assert msgs[-1][1] == "collected" and "2 new lead(s) saved" in msgs[-1][3] and "failed: nope, Broken platform" in msgs[-1][3]
+    assert msgs[-1][1] == "collected" and "2 new post(s) saved and scored by heuristics: 2 eligible" in msgs[-1][3] and "failed: nope, Broken platform" in msgs[-1][3]
     assert doc["progress"]["current"] == doc["progress"]["total"] == 2
     assert rep.totals()["inserted"] == 2
 
@@ -117,11 +118,13 @@ def test_scoring_progress_reports_batches_and_counts(db, settings):
         score_pending(db, settings, llm=GroqScorer(settings, GroqLLM(settings, http_client=httpx.Client())),
                       run_id=rid)
     ev = [e["message"] for e in db.runs.find_one({"_id": rid})["events"]]
-    assert ev[0] == "Initializing lead scoring" and ev[1] == "Retrieved 4 unscored lead(s)"
-    assert any("1 job seeker / non-hiring post(s) rejected by rules" in m and "3 post(s) need Groq" in m for m in ev)
+    assert ev[0] == "Initializing lead scoring" and ev[1] == "Retrieved 4 post(s) to process"
+    assert any("4 post(s) evaluated - 3 eligible for Groq, 1 filtered" in m for m in ev)
+    assert any("Skipped 0 post(s) already analyzed" in m and "3 post(s) will be sent to Groq" in m for m in ev)
     assert any(m.startswith("Sending batch 1/2 to Groq (2 post(s), 0/3") for m in ev)
     assert any(m.startswith("Sending batch 2/2 to Groq (1 post(s), 2/3") for m in ev)
-    assert ev[-1].startswith("Scoring completed: 4 lead(s) scored (3 by Groq in 2 request(s)")
+    assert ev[-1].startswith("Scoring completed: 4 evaluated by heuristics, 1 filtered, 3 eligible for Groq - "
+                             "3 scored by Groq in 2 request(s)")
 
 
 def test_empty_scoring_run_and_groq_error_are_reported(db, settings):
@@ -129,7 +132,7 @@ def test_empty_scoring_run_and_groq_error_are_reported(db, settings):
     rid = db.runs.insert_one({"kind": "score_job", "status": "running", "events": []}).inserted_id
     score_pending(db, settings, run_id=rid)
     ev = [e["message"] for e in db.runs.find_one({"_id": rid})["events"]]
-    assert "Retrieved 0 unscored lead(s)" in ev and ev[-1].startswith("Scoring completed: 0 lead(s) scored")
+    assert "Retrieved 0 post(s) to process" in ev and ev[-1].startswith("Scoring completed: 0 evaluated")
     db.leads.insert_one({"title": "", "text": CLIENT, "fingerprint": "x", "source": "t", "source_id": "x",
                          "status": "new", "score": None, "collected_at": NOW, "posted_at": NOW,
                          "date_source": "platform_created", "contact": {}, "extra": {}})

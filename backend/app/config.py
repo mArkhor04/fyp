@@ -67,7 +67,8 @@ class Settings(BaseSettings):
     groq_max_post_chars: int = 2500            # post text sent to Groq is cut to this many characters
 
     scoring_backend: str = "llm"    # llm (Groq; error if no key) | heuristic | auto (Groq if key, else heuristic - logged)
-    prefilter_enabled: bool = True  # reject obvious job seekers / non-hiring posts before Groq
+    prefilter_enabled: bool = True  # stage-1 heuristic gate before Groq (false = every post goes to Groq)
+    heuristic_min_score: int = 35   # stage-1 score (0-100) a post needs to be sent to Groq; adjustable in the dashboard
     qualify_threshold: float = 0.6  # weighted score >= 60/100 (and evidence verified) => "qualified"
     uncertain_threshold: float = 0.4  # 40..59, or ambiguous intent => "uncertain"
     min_confidence: float = 0.6       # LLM confidence below this => "uncertain", never "qualified"

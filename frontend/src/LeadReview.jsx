@@ -36,6 +36,46 @@ const POST_FACTORS = [
   ["urgency_timeline", "Urgency / timeline"],
   ["service_match", "Matches our services"],
 ];
+const STAGES = [
+  ["", "All pipeline stages"],
+  ["passed", "Passed heuristic filter"],
+  ["filtered", "Rejected by heuristics"],
+  ["sent", "Sent to Groq (analyzed)"],
+  ["awaiting", "Awaiting AI analysis"],
+  ["clients", "Potential clients"],
+  ["not_clients", "Job seekers / irrelevant"],
+];
+const H_CLASS = {
+  potential_client: "client",
+  unclear: "unclear",
+  job_seeker: "job seeker",
+  employment_ad: "job ad",
+  discussion: "discussion",
+  irrelevant: "irrelevant",
+};
+
+function HeuristicPill({ h }) {
+  if (!h) return <span className="pill muted">—</span>;
+  const cls = h.passed ? "hi" : h.classification === "potential_client" || h.classification === "unclear" ? "mid" : "lo";
+  return (
+    <span className={`pill ${cls}`} title={`${h.explanation}\n${(h.reasons || []).join("\n")}`}>
+      {h.score}
+      <small className="pill-cat">
+        {h.passed ? "✓ " : "✕ "}
+        {H_CLASS[h.classification] || h.classification}
+      </small>
+    </span>
+  );
+}
+
+function AiCell({ lead }) {
+  const st = lead.ai_status;
+  if (st === "filtered") return <span className="tag muted" title="Below the heuristic threshold: not sent to Groq">not sent</span>;
+  if (st === "pending") return <span className="tag" title="Passed the heuristic filter, waiting for Groq">awaiting AI</span>;
+  if (st === "expired") return <span className="tag muted">expired</span>;
+  return <ScorePill score={lead.score} />;
+}
+
 const CATEGORY_SHORT = {
   client: "client",
   job_seeker: "job seeker",
@@ -55,7 +95,8 @@ function PostPill({ ps }) {
 }
 
 export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) {
-  const [filters, setFilters] = useState({ status: "", source: "", q: "", labelled: "", sort: "score" });
+  const [filters, setFilters] = useState({ status: "", source: "", q: "", labelled: "", sort: "score", stage: "" });
+  const [skippedPost, setSkippedPost] = useState(null); // {id, reason} when Score post was stopped by the gate
   const [page, setPage] = useState(1);
   const [data, setData] = useState({ items: [], total: 0, page_size: 25 });
   const [sel, setSel] = useState(0);
@@ -175,6 +216,12 @@ export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) 
     setScoringPost(lead.id);
     try {
       const r = await api.postScore(lead.id, force);
+      if (r.skipped) {
+        setSkippedPost({ id: lead.id, reason: r.reason });
+        notify("Not sent to Groq: filtered by heuristics (use “Score anyway” to force)", "error");
+        return;
+      }
+      setSkippedPost(null);
       const ps = r.post_score;
       setData((d) => ({ ...d, items: d.items.map((x) => (x.id === lead.id ? { ...x, post_score: ps } : x)) }));
       setDetail((d) => (d && d.id === lead.id ? { ...d, post_score: ps, post_score_status: "current" } : d));
@@ -216,13 +263,21 @@ export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) 
               </option>
             ))}
           </select>
+          <select value={filters.stage} onChange={set("stage")} title="Two-stage pipeline: heuristics first, then Groq">
+            {STAGES.map(([v, l]) => (
+              <option key={v} value={v}>
+                {l}
+              </option>
+            ))}
+          </select>
           <select value={filters.labelled} onChange={set("labelled")}>
             <option value="">Labelled + unlabelled</option>
             <option value="false">Needs label</option>
             <option value="true">Labelled</option>
           </select>
           <select value={filters.sort} onChange={set("sort")}>
-            <option value="score">Highest score</option>
+            <option value="score">Highest AI score</option>
+            <option value="heuristic">Highest heuristic score</option>
             <option value="newest">Newest post</option>
             <option value="collected">Recently collected</option>
           </select>
@@ -237,7 +292,8 @@ export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) 
         <table>
           <thead>
             <tr>
-              <th title="Pipeline qualification score (bulk scoring)">Lead score</th>
+              <th title="Stage 1: deterministic heuristic score (no AI); ✓ = passed the threshold">Heuristic</th>
+              <th title="Stage 2: Groq qualification score (only for posts sent to Groq)">AI score</th>
               <th title="Individual post score (Score post)">Post score</th>
               <th>Lead</th>
               <th>Source</th>
@@ -250,7 +306,10 @@ export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) 
             {data.items.map((l, i) => (
               <tr key={l.id} className={i === sel ? "sel" : ""} onClick={() => setSel(i)}>
                 <td>
-                  <ScorePill score={l.score} />
+                  <HeuristicPill h={l.heuristic} />
+                </td>
+                <td>
+                  <AiCell lead={l} />
                 </td>
                 <td>
                   {l.post_score ? (
@@ -362,15 +421,21 @@ export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) 
                 </button>
               )}
             </div>
+            <HeuristicBox detail={detail} />
             <PostScoreBox
               detail={detail}
               busy={scoringPost === detail.id}
               disabled={!!scoringPost}
               onScore={(force) => scorePost(detail, force)}
+              skipped={skippedPost && skippedPost.id === detail.id ? skippedPost.reason : null}
             />
             {detail.score && (
               <div className="scorebox">
-                <div className="box-title">Lead score (pipeline qualification)</div>
+                <div className="box-title">
+                  {detail.ai_status === "filtered"
+                    ? "AI lead score — not analyzed (filtered by heuristics)"
+                    : "AI lead score (Groq qualification, stage 2)"}
+                </div>
                 <div>
                   <b>{Math.round(detail.score.value * 100)}</b> / 100 · <code>{detail.score.backend}</code>
                   {detail.baseline_score && detail.baseline_score.backend !== detail.score.backend && (
@@ -429,7 +494,33 @@ function Assessment({ a, recencyNow }) {
     </div>
   );
 }
-function PostScoreBox({ detail, busy, disabled, onScore }) {
+function HeuristicBox({ detail }) {
+  const h = detail.heuristic;
+  if (!h) return null;
+  const sent = { analyzed: "yes", pending: "not yet (awaiting AI)", filtered: "no", expired: "no (expired)" }[
+    detail.ai_status
+  ];
+  return (
+    <div className={`scorebox heuristicbox ${h.passed ? "passed" : "filtered"}`}>
+      <div className="box-title">Heuristic screening (stage 1, no AI)</div>
+      <div>
+        <b>{h.score}</b> / 100 · threshold {h.threshold} ·{" "}
+        <span className={`decision ${h.passed ? "qualified" : "rejected"}`}>{h.passed ? "passed" : "filtered"}</span>{" "}
+        · class: <b>{H_CLASS[h.classification] || h.classification}</b> · sent to Groq: <b>{sent || "—"}</b>
+      </div>
+      <p>{h.explanation}</p>
+      {h.reasons?.length > 0 && (
+        <ul className="reasons">
+          {h.reasons.map((r) => (
+            <li key={r}>{r}</li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function PostScoreBox({ detail, busy, disabled, onScore, skipped }) {
   const ps = detail.post_score;
   return (
     <div className="scorebox postscore">
@@ -445,6 +536,15 @@ function PostScoreBox({ detail, busy, disabled, onScore }) {
           <button onClick={() => onScore(false)} disabled={disabled}>
             {busy ? "Scoring…" : "Score post"}
           </button>
+          {skipped && (
+            <>
+              <p className="error small">{skipped}</p>
+              <button className="ghost" onClick={() => onScore(true)} disabled={disabled}
+                      title="Send this filtered post to Groq anyway (uses one API request)">
+                Score anyway
+              </button>
+            </>
+          )}
         </>
       ) : (
         <>

@@ -90,7 +90,22 @@ def stats(db=Depends(get_db)):
     })
 
 
-SORTS = {"newest": ("posted_at", -1), "score": ("score.value", -1), "collected": ("collected_at", -1)}
+SORTS = {"newest": ("posted_at", -1), "score": ("score.value", -1), "collected": ("collected_at", -1),
+         "heuristic": ("heuristic.score", -1)}
+
+# Pipeline-stage filters for the lead list (two-stage scoring)
+STAGES = {
+    "passed": {"heuristic.passed": True},                                   # passed the heuristic gate
+    "filtered": {"ai_status": "filtered"},                                  # rejected by heuristics
+    "sent": {"ai_status": "analyzed"},                                      # analyzed by Groq (or its cache)
+    "awaiting": {"ai_status": "pending"},                                   # eligible, waiting for Groq
+    "clients": {"$or": [{"ai_status": "analyzed",
+                         "score.assessment.decision": {"$in": ["qualified", "uncertain"]}},
+                        {"ai_status": "pending", "heuristic.classification": "potential_client"}]},
+    "not_clients": {"$or": [{"heuristic.classification": {"$in": ["job_seeker", "employment_ad",
+                                                                  "discussion", "irrelevant"]}},
+                            {"ai_status": "analyzed", "score.assessment.decision": "rejected"}]},
+}
 
 
 @router.get("/leads")
@@ -105,6 +120,7 @@ def list_leads(
     page_size: int = Query(25, ge=1, le=200),
     include_expired: bool = False,
     decision: Optional[str] = Query(None, pattern="^(qualified|uncertain|rejected)$"),
+    stage: Optional[str] = Query(None, pattern="^(passed|filtered|sent|awaiting|clients|not_clients)$"),
     window: Optional[str] = Query(None, description="preset: " + ", ".join(WINDOW_PRESETS)),
     hours: Optional[float] = Query(None, gt=0),
     start: Optional[str] = None,
@@ -126,6 +142,8 @@ def list_leads(
             flt["status"] = {"$ne": LeadStatus.EXPIRED.value}
     if decision:
         flt["score.assessment.decision"] = decision
+    if stage:
+        flt.setdefault("$and", []).append(STAGES[stage])
     if source:
         flt["source"] = source
     if labelled is not None:
@@ -156,14 +174,21 @@ def get_lead(lead_id: str, db=Depends(get_db), s: Settings = Depends(get_setting
 
 @router.post("/leads/{lead_id}/post-score")
 def score_one_post(lead_id: str, force: bool = False, db=Depends(get_db), s: Settings = Depends(get_settings)):
-    """Individual post score (Groq, this post only). Reuses the stored result unless the post or
-    the analysis configuration changed, or force=true. Independent of the pipeline lead score."""
+    """Individual post score (Groq, this post only). Same credit-saving rules as bulk scoring:
+    a post the heuristic gate filtered is NOT sent (answer: skipped + the reason), and a stored
+    result is reused unless the post or configuration changed. force=true overrides both."""
     from ..llm import LLMNotConfigured
     from ..scoring.post_score import score_post
 
     lead = db.leads.find_one({"_id": _oid(lead_id)})
     if not lead:
         raise HTTPException(404, "lead not found")
+    from ..scoring.screening import effective_threshold, gate
+
+    h = gate(lead, effective_threshold(db, s))
+    if s.prefilter_enabled and not h["passed"] and not force:
+        return jsonable({"lead_id": lead_id, "skipped": True, "heuristic": h,
+                         "reason": h["explanation"] + ". Not sent to Groq - use 'Score anyway' to force it."})
     tracker = UsageTracker(db)
     llm = GroqLLM(s, usage_sink=tracker.record, budget_used=tracker.tokens_today)
     if not llm.configured():
@@ -401,6 +426,54 @@ def llm_health(db=Depends(get_db), s: Settings = Depends(get_settings)):
 def llm_usage(days: int = Query(30, ge=1, le=365), db=Depends(get_db)):
     from datetime import timedelta
     return jsonable(usage_summary(db, datetime.now(timezone.utc) - timedelta(days=days)))
+
+
+# ---- stage-1 heuristic threshold -------------------------------------------------------
+
+@router.get("/settings/heuristic")
+def get_heuristic_settings(preview: Optional[int] = Query(None, ge=0, le=100), db=Depends(get_db),
+                           s: Settings = Depends(get_settings)):
+    """Current threshold and how the stored posts' heuristic scores are distributed, so the effect
+    of another threshold (`preview`) can be seen before saving it."""
+    from ..scoring.screening import PASSABLE, effective_threshold
+
+    current = effective_threshold(db, s)
+    rows = list(db.leads.find({"heuristic.score": {"$exists": True}},
+                              {"heuristic.score": 1, "heuristic.classification": 1}))
+    def would_pass(t):
+        return sum(1 for r in rows if r["heuristic"]["score"] >= t and r["heuristic"].get("classification") in PASSABLE)
+    buckets = {f"{b}-{b + 9}": 0 for b in range(0, 100, 10)}
+    for r in rows:
+        b = min(90, (int(r["heuristic"]["score"]) // 10) * 10)
+        buckets[f"{b}-{b + 9}"] += 1
+    by_class: dict[str, int] = {}
+    for r in rows:
+        c = r["heuristic"].get("classification", "?")
+        by_class[c] = by_class.get(c, 0) + 1
+    out = {"min_score": current, "default": int(s.heuristic_min_score),
+           "source": "dashboard" if db.app_settings.find_one({"_id": "heuristic"}) else "env (HEURISTIC_MIN_SCORE)",
+           "gate_enabled": s.prefilter_enabled, "posts_with_heuristic": len(rows),
+           "would_pass_now": would_pass(current), "score_histogram": buckets, "by_classification": by_class}
+    if preview is not None:
+        out["preview"] = {"min_score": preview, "would_pass": would_pass(preview)}
+    return out
+
+
+@router.put("/settings/heuristic")
+def put_heuristic_settings(body: dict, db=Depends(get_db), s: Settings = Depends(get_settings)):
+    """Save the threshold (0-100) used from now on, or {"min_score": null} to go back to .env."""
+    from ..scoring.screening import set_threshold
+
+    v = body.get("min_score")
+    if v is not None:
+        try:
+            v = int(v)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "min_score must be an integer 0-100 or null")
+        if not 0 <= v <= 100:
+            raise HTTPException(400, "min_score must be between 0 and 100")
+    set_threshold(db, v)
+    return get_heuristic_settings(None, db, s)
 
 
 # ---- lead sources (Agent-Reach + native) ---------------------------------------------
