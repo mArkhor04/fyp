@@ -48,7 +48,7 @@ def test_genuine_requests_pass_including_different_wording(text):
     ("Looking for US companies with a software or AI project. I can help with AI automation, custom SaaS and MVP "
      "development. Book a free consultation.", "job_seeker"),
     ("I'm opening my calendar for a small number of paid AI engineering and automation projects.", "job_seeker"),
-    ("Looking for 5 Agency Partners | White-Label AI Automation Partnership", "job_seeker"),
+    ("We offer white-label AI automation for agencies: resell our voice agents under your brand.", "job_seeker"),
     ("#OpenToWork Python developer with 4 years of experience, looking for new opportunities.", "job_seeker"),
     ("We're hiring a Senior Data Engineer (full-time, hybrid). Apply now, notice period max 30 days.", "employment_ad"),
     ("AI agents are changing everything. Here are 5 lessons from building them this year. What do you think?",
@@ -58,6 +58,14 @@ def test_genuine_requests_pass_including_different_wording(text):
 def test_non_clients_are_filtered(text, cls):
     r = s1(text)
     assert not r["passed"] and r["classification"] == cls, r
+
+
+def test_white_label_with_a_hiring_request_goes_to_groq():
+    """Real LinkedIn case: a consultant looking for a white-label delivery partner is a buyer;
+    an agency offering white-label services is a seller. Rules cannot tell - Groq decides."""
+    r = s1("Looking for a solid IT / Tech Agency for a long-term collaboration. My clients need AI automations; "
+           "I need a reliable back-end tech partner for white-label delivery.")
+    assert r["passed"] and "partner_ambiguous" in r["signals"]
 
 
 def test_technical_keywords_alone_do_not_score_high():

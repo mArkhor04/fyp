@@ -22,7 +22,8 @@ import re
 from typing import Optional
 from urllib.parse import urlsplit
 
-_HEADER_RE = re.compile(r"^\s*#\s.*?\s·\s*LinkedIn\s*·[^\n]*\n+", re.S)
+# "# <title> | <author> · LinkedIn · <date>" or "# <title> - <author> · <ISO date>"
+_HEADER_RE = re.compile(r"^\s*#\s[^\n]*?·\s*(?:LinkedIn\s*·\s*[^\n]*|\d{4}-\d{2}-\d{2}T[^\n]*)\n+")
 _HEADLINE_RE = re.compile(r"^\s*\*\*(?P<author>[^*\n]{1,120})\*\*\s*:\s*(?P<headline>[^\n]*)\n+", re.S)
 _RULE_RE = re.compile(r"^\s*---\s*\n+")
 _TRAILER_RE = re.compile(r"\n+\s*---\s*$")

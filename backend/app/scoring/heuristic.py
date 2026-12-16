@@ -24,13 +24,13 @@ BACKEND = "heuristic"
 
 _HIRE_NOUN = (r"(?:someone|somebody|developers?|devs?|engineers?|programmers?|coders?|freelancers?|agency|"
               r"agencies|team|contractors?|consultants?|experts?|designers?|data scientists?|analysts?|"
-              r"specialists?|person|partner|builder)")
+              r"specialists?|person|partners?|builders?)")
 _NOT_A_JOB = r"(?!\s+(?:jobs?|roles?|positions?|work|opportunit\w*|gigs?|internships?)\b)"
 
 HIRE_PATTERNS = [
     # "looking for / need / hiring (an experienced ML) engineer"
     re.compile(r"\b(?:looking for|look for|need|needs|needed|seeking|searching for|want|wanted|hiring|"
-               r"to hire|require|requires|in search of)\s+(?:an?\s+|some\s+|the\s+)?(?:[\w.+#/-]+\s+){0,3}?"
+               r"to hire|require|requires|in search of|scouting)\s+(?:an?\s+|some\s+|the\s+|\d+\s+)?(?:[\w.+#/-]+\s+){0,4}?"
                + _HIRE_NOUN + r"\b" + _NOT_A_JOB, re.I),
     # "someone / a developer to build / who can develop ..."
     re.compile(_HIRE_NOUN + r"\s+(?:to|who can|that can|who could|able to|for)\s+(?:help\s+(?:us\s+|me\s+)?)?"
@@ -40,6 +40,8 @@ HIRE_PATTERNS = [
     re.compile(r"\b(?:we|i)(?:'re|'m| are| am)?\s+(?:looking to|want to|planning to|would like to)\s+"
                r"(?:outsource|hire|contract)\b", re.I),
     re.compile(r"\bwho can (?:build|develop|create|make|automate|implement)\b", re.I),
+    # "AI Automation Expert Wanted", "Flutter developer needed"
+    re.compile(_HIRE_NOUN + r"\s+(?:wanted|needed|required)\b", re.I),
     # money offered for a specific piece of work: "paid bounty ($300) for fixing ...", "will pay $500 to build"
     re.compile(r"\b(?:paid bounty|bounty|will pay|paying|we pay|i pay)\b[^.\n]{0,40}?\b(?:for|to)\s+"
                r"(?:fix|build|develop|implement|add|creat|mak|integrat|migrat|automat)\w*", re.I),
@@ -323,8 +325,10 @@ DISCUSSION_PATTERNS = [
     *[rx for rx, _ in NON_LEAD],
 ]
 # Recruiting partners/resellers is the sell side even though it says "looking for ... agency"
-PARTNER_RE = re.compile(r"\b(?:white[- ]label|referral partners?|agency partners?|partnership program|resell(?:er)?s?|"
-                        r"affiliate partners?|channel partners?)\b", re.I)
+PARTNER_RE = re.compile(r"\b(?:white[- ]label|referral partners?|partnership program|resell(?:er)?s?|"
+                        r"affiliate partners?)\b", re.I)
+# "agency partners" / "sales partners": either someone outsourcing projects or a seller -> mild, Groq decides
+PARTNER_SOFT_RE = re.compile(r"\b(?:agency|sales|delivery|tech(?:nology)?) partners\b", re.I)
 
 # V2EX (Chinese): [项目外包]/外包/需求/预算 = a client; [个人接单]/[远程接单]/接单/承接 = a seller
 V2EX_CLIENT = re.compile(r"项目外包|寻找.{0,10}(?:团队|开发|外包|技术)|找人(?:开发|做)|外包需求|预算|求(?:开发|外包)|招募|有偿")
@@ -371,6 +375,8 @@ def screen(lead: dict, threshold: int) -> dict:
     decisive = _first(SEEKER_DECISIVE, text)
     suggestive = _first(SEEKER_SUGGESTIVE, text)
     seller = _first(SELLER_PATTERNS, text)
+    if decisive and re.search(r"\b" + _HIRE_NOUN + r"\b", decisive.group(0), re.I):
+        decisive = None  # "looking for someone who can work with me" is a hiring request, not a job hunt
     job_ad = _first(JOB_AD_PATTERNS, text)
     discussion = _first(DISCUSSION_PATTERNS, text)
     category = next((c for c, rx in _CATS if rx.search(text)), None)
@@ -419,8 +425,12 @@ def screen(lead: dict, threshold: int) -> dict:
     elif suggestive and not asking:
         add("self_description", -15, f'describes own skills "{_quote(suggestive)}"')
     partner = PARTNER_RE.search(text)
-    if partner:
-        add("partner_call", -55, f'partner / white-label / reseller call "{_quote(partner)}"')
+    if partner and not (hire or request):
+        add("partner_call", -55, f'white-label / reseller / referral offer "{_quote(partner)}"')
+    elif partner:  # with a hiring request it may be a buyer wanting a white-label delivery partner
+        add("partner_ambiguous", -25, f'white-label / reseller wording "{_quote(partner)}" (ambiguous: Groq decides)')
+    elif PARTNER_SOFT_RE.search(text):
+        add("partner_soft", -15, f'partner call "{_quote(PARTNER_SOFT_RE.search(text))}" (ambiguous: Groq decides)')
     if seller:
         add("seller", -45 if not hire else -30, f'offers services "{_quote(seller)}"')
     if job_ad and not contract:
@@ -438,7 +448,8 @@ def screen(lead: dict, threshold: int) -> dict:
         score = max(0, min(100, sum(pts.values())))
 
     # ---- preliminary classification
-    if label or decisive or partner or (seller and not (hire or tag or request)) or pts.get("v2ex_seller"):
+    if label or decisive or pts.get("partner_call") or (seller and not (hire or tag or request)) \
+            or pts.get("v2ex_seller"):
         classification = "job_seeker"
     elif (job_ad and not contract and not request) and not (platform == "linkedin" and contract):
         classification = "employment_ad"
