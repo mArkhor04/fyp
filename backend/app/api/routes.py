@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from bson import ObjectId
 from bson.errors import InvalidId
+from pydantic import BaseModel as _BaseModel
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
@@ -161,8 +162,11 @@ def list_leads(
     total = db.leads.count_documents(flt)
     proj = {"text": 0, "extra.simhash": 0}
     cur = db.leads.find(flt, proj).sort([(key, direction), ("_id", -1)]).skip((page - 1) * page_size).limit(page_size)
+    from ..scoring.final import final_summary
+
+    items = [{**d, "final": final_summary(d)} for d in cur]
     return {"total": total, "page": page, "page_size": page_size, "window": w.describe(),
-            "items": jsonable(list(cur))}
+            "items": jsonable(items)}
 
 
 @router.get("/leads/{lead_id}")
@@ -173,6 +177,8 @@ def get_lead(lead_id: str, db=Depends(get_db), s: Settings = Depends(get_setting
     doc["recency_now"] = lead_recency(doc, s).as_dict()
     from ..scoring.post_score import post_score_status
     doc["post_score_status"] = post_score_status(doc, s)
+    from ..scoring.final import final_summary
+    doc["final"] = final_summary(doc)
     return jsonable(doc)
 
 
@@ -574,13 +580,14 @@ def test_lead_source(source_id: str, window: Optional[str] = None, hours: Option
 
 # ---- pipeline run: selected sources + time window -> collect -> Groq -> store -------------
 
-def _pipeline(db, s: Settings, run_id, sources: list[str], w: TimeWindow, score: bool) -> None:
+def _pipeline(db, s: Settings, run_id, sources: list[str], w: TimeWindow, score: bool,
+              keywords: Optional[list[str]] = None) -> None:
     from ..pipeline.progress import Progress
 
     now = lambda: datetime.now(timezone.utc)  # noqa: E731
     progress = Progress(db, run_id)  # one sequence of events for the whole run
     try:
-        rep = run_collection(db, s, only=sources, window=w, run_id=run_id, progress=progress)
+        rep = run_collection(db, s, only=sources, window=w, run_id=run_id, progress=progress, keywords=keywords)
         update: dict[str, Any] = {"collect_totals": rep.totals(),
                                   "source_errors": {k: v.error for k, v in rep.sources.items() if v.error}}
         if score:
@@ -604,7 +611,13 @@ def _pipeline(db, s: Settings, run_id, sources: list[str], w: TimeWindow, score:
 @router.post("/pipeline/run")
 def run_pipeline(body: PipelineRunIn, bg: BackgroundTasks, db=Depends(get_db), s: Settings = Depends(get_settings)):
     """The dashboard's "Run collection": only the selected sources, only the selected window."""
+    from ..collectors import keywords as kwmod
+
     w = window_from(s, body.window, body.hours, body.start, body.end)
+    try:
+        keywords = kwmod.validate_keywords(body.keywords)
+    except kwmod.KeywordError as exc:
+        raise HTTPException(400, f"keywords: {exc}")
     known = {e["id"]: e for e in lead_sources(s)["sources"]}
     unknown = [x for x in body.sources if x not in known]
     if unknown:
@@ -612,14 +625,67 @@ def run_pipeline(body: PipelineRunIn, bg: BackgroundTasks, db=Depends(get_db), s
     _claim_job()
     try:
         run_id = db.runs.insert_one({"kind": "pipeline", "status": "running", "stage": "queued",
-                                     "sources": body.sources, "window": w.to_dict(), "window_label": w.describe(),
+                                     "sources": body.sources, "keywords": keywords, "window": w.to_dict(),
+                                     "window_label": w.describe(),
                                      "started_at": datetime.now(timezone.utc), "events": []}).inserted_id
+        kwmod.remember(db, keywords, datetime.now(timezone.utc))
     except Exception:
         _job_lock.release()
         raise
-    bg.add_task(_locked, _pipeline, db, s, run_id, body.sources, w, body.score)
+    bg.add_task(_locked, _pipeline, db, s, run_id, body.sources, w, body.score, keywords)
     not_ready = {x: known[x]["status"] for x in body.sources if known[x]["status"] != "ready"}
-    return {"ok": True, "run_id": str(run_id), "window": w.describe(), "not_ready": not_ready}
+    return {"ok": True, "run_id": str(run_id), "window": w.describe(), "not_ready": not_ready,
+            "keywords": keywords}
+
+
+# ---- collection keywords ---------------------------------------------------------------------
+
+class KeywordPlanIn(_BaseModel):
+    sources: list[str] = []
+    keywords: list[str] = []
+
+
+@router.get("/collection/keywords")
+def collection_keywords(db=Depends(get_db), s: Settings = Depends(get_settings)):
+    """Defaults (config/sources.yaml), the previous run's keywords and the keyword history."""
+    from ..collectors import keywords as kwmod
+
+    defaults = kwmod.default_keywords(s.sources_file)
+    last = kwmod.last_used(db)
+    return jsonable({"defaults": defaults, "last_used": last, "initial": defaults if last is None else last,
+                     "history": kwmod.history(db), "max_keywords": kwmod.MAX_KEYWORDS,
+                     "max_length": kwmod.MAX_LEN})
+
+
+@router.post("/collection/keywords/plan")
+def collection_keyword_plan(body: KeywordPlanIn, s: Settings = Depends(get_settings)):
+    """What each selected source will do with these keywords (no network call): search with
+    the listed queries, filter its posts (cannot search), or use its built-in queries."""
+    from ..collectors import keywords as kwmod
+    from ..collectors import load_sources
+
+    try:
+        keywords = kwmod.validate_keywords(body.keywords)
+    except kwmod.KeywordError as exc:
+        raise HTTPException(400, f"keywords: {exc}")
+    srcs = {x["name"]: x for x in load_sources(s.sources_file)}
+    out = []
+    for name in body.sources:
+        src = srcs.get(name)
+        if src is None:
+            raise HTTPException(400, f"unknown source: {name}")
+        out.append({"source": name, "label": src.get("label") or name,
+                    **kwmod.plan_for(src["kind"], src.get("options") or {}, keywords)})
+    return {"keywords": keywords, "sources": out}
+
+
+@router.delete("/collection/keywords/history")
+def forget_keyword(keyword: str = Query(..., min_length=1), db=Depends(get_db)):
+    from ..collectors import keywords as kwmod
+
+    if not kwmod.forget(db, keyword):
+        raise HTTPException(404, "keyword not in history")
+    return {"ok": True}
 
 
 @router.get("/runs/active")

@@ -18,6 +18,18 @@
 # window chosen in the dashboard (default RECENCY_DAYS). Items without a trusted
 # publication date are rejected.
 
+# Default collection keywords offered in the dashboard (the topics of the built-in
+# queries below). The user can change them before every run; with keywords, each source
+# that can search builds its queries from them (app/collectors/keywords.py). With no
+# keywords, every source runs its own `queries` below.
+default_keywords:
+  - "website development"
+  - "mobile app development"
+  - "AI chatbot"
+  - "business process automation"
+  - "Power BI dashboard"
+  - "MVP development"
+
 sources:
   # ---------------- Agent-Reach -------------------------------------------
   - name: ar_web_dev_partner

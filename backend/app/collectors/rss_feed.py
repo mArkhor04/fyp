@@ -36,6 +36,9 @@ class RSSCollector(Collector):
             text = html_to_text(e.get("summary") or e.get("description") or "")
             if include and not any(p.search(f"{title}\n{text}") for p in include):
                 continue
+            hits = self.keyword_filter(f"{title}\n{text}")   # a feed cannot be searched: filter
+            if hits == []:
+                continue
             # Publication time only. <updated> / <lastBuildDate> describe edits, not
             # publication, so an entry with only an updated time stays undated and
             # is rejected by the recency gate.
@@ -50,5 +53,5 @@ class RSSCollector(Collector):
                 author=e.get("author"),
                 posted_at=posted,
                 date_source="feed_published" if posted else None,
-                extra={"feed": url},
+                extra={"feed": url, **({"keywords_matched": hits} if hits else {})},
             )

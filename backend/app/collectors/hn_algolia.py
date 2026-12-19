@@ -37,7 +37,18 @@ class HNAlgoliaCollector(Collector):
             for key in thread_keys:
                 prefix = THREADS[key]
                 for story in self._find_threads(client, prefix, months_back):
-                    yield from self._thread_comments(client, story, key)
+                    if not self.keywords:
+                        yield from self._thread_comments(client, story, key)
+                        continue
+                    # keywords: Algolia full-text search inside the thread, one query per keyword
+                    seen: set[str] = set()
+                    for kw, q in self.search_queries():
+                        for item in self._thread_comments(client, story, key, query=q):
+                            if item.source_id in seen:
+                                continue
+                            seen.add(item.source_id)
+                            item.extra["keyword"] = kw
+                            yield item
 
     def _find_threads(self, client, prefix: str, months_back: int) -> list[dict]:
         r = client.get(
@@ -50,13 +61,14 @@ class HNAlgoliaCollector(Collector):
         hits.sort(key=lambda h: h.get("created_at_i", 0), reverse=True)
         return hits[:months_back]
 
-    def _thread_comments(self, client, story: dict, thread_key: str) -> Iterable[RawItem]:
+    def _thread_comments(self, client, story: dict, thread_key: str, query: str = "") -> Iterable[RawItem]:
         story_id = str(story["objectID"])
         page, pages = 0, 1
         while page < pages:
             r = client.get(
                 f"{API}/search_by_date",
-                params={"tags": f"comment,story_{story_id}", "hitsPerPage": 1000, "page": page},
+                params={"tags": f"comment,story_{story_id}", "hitsPerPage": 1000, "page": page,
+                        **({"query": query} if query else {})},
             )
             if r.status_code != 200:
                 raise CollectorError(f"HN Algolia comments failed: HTTP {r.status_code}")

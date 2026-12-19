@@ -17,13 +17,20 @@ function fmtDate(s) {
   return d.toLocaleDateString(undefined, { day: "2-digit", month: "short" });
 }
 
-function ScorePill({ score }) {
-  if (!score) return <span className="pill muted">—</span>;
-  const v = Math.round(score.value * 100);
-  const cls = v >= 60 ? "hi" : v >= 35 ? "mid" : "lo";
+// The ONE score shown in the lead list: the pipeline's final score (backend: scoring/final.py)
+function FinalScore({ f, big = false }) {
+  if (!f || f.status !== "scored")
+    return (
+      <span className={`final-score none ${big ? "big" : ""}`} title={f?.explanation || "Not scored yet"}>
+        Not scored
+        {f?.status === "awaiting_ai" && <small>awaiting AI</small>}
+      </span>
+    );
+  const cls = { qualified: "hi", uncertain: "mid", rejected: "lo" }[f.decision] || (f.value >= 60 ? "hi" : f.value >= 35 ? "mid" : "lo");
   return (
-    <span className={`pill ${cls}`} title={score.backend}>
-      {v}
+    <span className={`final-score ${cls} ${big ? "big" : ""}`} title={`${f.source}${f.decision ? ` · ${f.decision}` : ""}`}>
+      {f.value}
+      {big && <span className="of">/100</span>}
     </span>
   );
 }
@@ -57,57 +64,9 @@ const H_CLASS = {
   irrelevant: "irrelevant",
 };
 
-function HeuristicPill({ h }) {
-  if (!h) return <span className="pill muted">—</span>;
-  const cls = h.passed ? "hi" : h.classification === "potential_client" || h.classification === "unclear" ? "mid" : "lo";
-  return (
-    <span className={`pill ${cls}`} title={`${h.explanation}\n${(h.reasons || []).join("\n")}`}>
-      {h.score}
-      <small className="pill-cat">
-        {h.passed ? "✓ " : "✕ "}
-        {H_CLASS[h.classification] || h.classification}
-      </small>
-    </span>
-  );
-}
 
-function AiCell({ lead }) {
-  const st = lead.ai_status;
-  if (st === "filtered") return <span className="tag muted" title="Below the heuristic threshold: not sent to Groq">not sent</span>;
-  if (st === "pending") return <span className="tag" title="Passed the heuristic filter, waiting for Gemini / Groq">awaiting AI</span>;
-  if (st === "prefilter_rejected")
-    return (
-      <span className="tag muted" title={`Gemini-stage keyword rules: ${lead.gemini?.prefilter || ""}. Not sent to Gemini or Groq`}>
-        rules ✕
-      </span>
-    );
-  if (st === "gemini_rejected")
-    return (
-      <span className="tag muted" title={`Gemini: ${lead.gemini?.reasoning || "not a qualified buyer"}. Not sent to Groq`}>
-        Gemini ✕
-      </span>
-    );
-  if (st === "expired") return <span className="tag muted">expired</span>;
-  return <ScorePill score={lead.score} />;
-}
 
-const CATEGORY_SHORT = {
-  client: "client",
-  job_seeker: "job seeker",
-  discussion: "discussion",
-  irrelevant: "irrelevant",
-  unclear: "unclear",
-};
 
-function PostPill({ ps }) {
-  const cls = ps.score >= 60 ? "hi" : ps.score >= 35 ? "mid" : "lo";
-  return (
-    <span className={`pill ${cls}`} title={`Individual post score · ${ps.category_label}\n${ps.explanation}`}>
-      {ps.score}
-      <small className="pill-cat">{CATEGORY_SHORT[ps.category] || ps.category}</small>
-    </span>
-  );
-}
 
 export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) {
   const [filters, setFilters] = useState({ status: "", source: "", q: "", labelled: "", sort: "score", stage: "" });
@@ -233,13 +192,14 @@ export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) 
       const r = await api.postScore(lead.id, force);
       if (r.skipped) {
         setSkippedPost({ id: lead.id, reason: r.reason });
-        notify("Not sent to Groq: filtered by heuristics (use “Score anyway” to force)", "error");
+        notify("Not sent to Groq: stopped by the filters (use “Score anyway” to force)", "error");
         return;
       }
       setSkippedPost(null);
       const ps = r.post_score;
       setData((d) => ({ ...d, items: d.items.map((x) => (x.id === lead.id ? { ...x, post_score: ps } : x)) }));
       setDetail((d) => (d && d.id === lead.id ? { ...d, post_score: ps, post_score_status: "current" } : d));
+      api.lead(lead.id).then((d) => setDetail((cur) => (cur && cur.id === d.id ? d : cur))).catch(() => {});
       notify(ps.cached ? `Post score ${ps.score}/100 (stored result, no Groq call)` : `Post scored by Groq: ${ps.score}/100`);
     } catch (e) {
       notify(`Post scoring failed: ${e.message}`, "error");
@@ -291,7 +251,7 @@ export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) 
             <option value="true">Labelled</option>
           </select>
           <select value={filters.sort} onChange={set("sort")}>
-            <option value="score">Highest AI score</option>
+            <option value="score">Highest final score</option>
             <option value="heuristic">Highest heuristic score</option>
             <option value="newest">Newest post</option>
             <option value="collected">Recently collected</option>
@@ -307,9 +267,7 @@ export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) 
         <table>
           <thead>
             <tr>
-              <th title="Stage 1: deterministic heuristic score (no AI); ✓ = passed the threshold">Heuristic</th>
-              <th title="Stage 2: Groq qualification score (only for posts sent to Groq)">AI score</th>
-              <th title="Individual post score (Score post)">Post score</th>
+              <th title="Final lead score from the scoring pipeline (details: click the lead)">Score</th>
               <th>Lead</th>
               <th>Source</th>
               <th>Posted</th>
@@ -321,27 +279,7 @@ export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) 
             {data.items.map((l, i) => (
               <tr key={l.id} className={i === sel ? "sel" : ""} onClick={() => setSel(i)}>
                 <td>
-                  <HeuristicPill h={l.heuristic} />
-                </td>
-                <td>
-                  <AiCell lead={l} />
-                </td>
-                <td>
-                  {l.post_score ? (
-                    <PostPill ps={l.post_score} />
-                  ) : (
-                    <button
-                      className="ghost tiny"
-                      disabled={!!scoringPost}
-                      title="Score this post individually with Groq"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        scorePost(l);
-                      }}
-                    >
-                      {scoringPost === l.id ? "…" : "Score"}
-                    </button>
-                  )}
+                  <FinalScore f={l.final} />
                 </td>
                 <td className="title">
                   <div>{l.title}</div>
@@ -436,38 +374,18 @@ export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) 
                 </button>
               )}
             </div>
-            <HeuristicBox detail={detail} />
-            <GeminiBox detail={detail} />
-            <PostScoreBox
+            <ScoringSection
               detail={detail}
-              busy={scoringPost === detail.id}
-              disabled={!!scoringPost}
-              onScore={(force) => scorePost(detail, force)}
-              skipped={skippedPost && skippedPost.id === detail.id ? skippedPost.reason : null}
+              postScore={
+                <PostScoreBox
+                  detail={detail}
+                  busy={scoringPost === detail.id}
+                  disabled={!!scoringPost}
+                  onScore={(force) => scorePost(detail, force)}
+                  skipped={skippedPost && skippedPost.id === detail.id ? skippedPost.reason : null}
+                />
+              }
             />
-            {detail.score && (
-              <div className="scorebox">
-                <div className="box-title">
-                  {detail.ai_status === "filtered"
-                    ? "AI lead score — not analyzed (filtered by heuristics)"
-                    : detail.ai_status === "prefilter_rejected"
-                      ? "AI lead score — not analyzed (rejected by the Gemini-stage keyword rules)"
-                      : detail.ai_status === "gemini_rejected"
-                        ? "AI lead score — not analyzed by Groq (Gemini: not a qualified buyer)"
-                        : "AI lead score (Groq qualification, final stage)"}
-                </div>
-                <div>
-                  <b>{Math.round(detail.score.value * 100)}</b> / 100 · <code>{detail.score.backend}</code>
-                  {detail.baseline_score && detail.baseline_score.backend !== detail.score.backend && (
-                    <> · heuristic {Math.round(detail.baseline_score.value * 100)}</>
-                  )}
-                </div>
-                <p>{detail.score.rationale}</p>
-                {detail.score.assessment?.decision && (
-                  <Assessment a={detail.score.assessment} recencyNow={detail.recency_now} />
-                )}
-              </div>
-            )}
             <div className="contact">
               <b>Published contact:</b>{" "}
               {detail.contact?.emails?.length ? detail.contact.emails.join(", ") : detail.contact?.channel_note || "none"}
@@ -477,6 +395,163 @@ export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) 
           </>
         )}
       </aside>
+    </div>
+  );
+}
+
+const SENT_TO_GROQ = {
+  analyzed: ["Yes", "ok"],
+  pending: ["Not yet — waiting for AI analysis (Score new)", ""],
+  filtered: ["No — below the heuristic threshold or not a client post", "no"],
+  prefilter_rejected: ["No — rejected by the keyword rules before Gemini", "no"],
+  gemini_rejected: ["No — Gemini: not a qualified buyer", "no"],
+  expired: ["No — outside the recency window", "no"],
+  rules_only: ["No — Groq is not configured (rule-based score)", "no"],
+  failed: ["Sent, but Groq failed — rule-based fallback score", "no"],
+};
+
+function Row({ k, children }) {
+  return (
+    <tr>
+      <th>{k}</th>
+      <td>{children}</td>
+    </tr>
+  );
+}
+
+// Everything about how this lead was scored. The final score is the headline; every
+// intermediate stage is a supporting row, with a status where a stage did not run.
+function ScoringSection({ detail, postScore }) {
+  const f = detail.final || { status: "not_scored" };
+  const h = detail.heuristic;
+  const g = detail.gemini;
+  const a = detail.score?.assessment || {};
+  const groqDecided = f.by_ai;
+  const status = detail.ai_status || (groqDecided ? "analyzed" : detail.score ? null : "pending");
+  const [sent, sentCls] = SENT_TO_GROQ[status] || (detail.score ? [groqDecided ? "Yes" : "No", groqDecided ? "ok" : "no"] : ["—", ""]);
+  const notReached = {
+    filtered: "Not reached — stopped by the heuristic filter",
+    expired: "Not reached — outside the recency window",
+    pending: "Not run yet",
+    rules_only: "Not run — Groq is not configured",
+  }[status];
+  const geminiText = !g
+    ? notReached || (detail.score ? "Skipped — Gemini was not configured when this post was scored" : "Not run yet")
+    : g.prefilter
+      ? `Rejected by keyword rules: ${g.prefilter}`
+      : g.error
+        ? `Failed: ${g.error} — retried on the next run`
+        : `${g.is_qualified_lead ? "Qualified buyer" : "Not qualified"} · ${ROLE[g.poster_role] || g.poster_role}, ${
+            ENGAGEMENT[g.engagement_type] || g.engagement_type
+          }, confidence ${Math.round((g.confidence_score || 0) * 100)}%`;
+  const kwFound = detail.extra?.keyword || (detail.extra?.keywords_matched || []).join(", ");
+  return (
+    <div className="scoring">
+      <div className={`final-head ${f.decision || "none"}`}>
+        <FinalScore f={f} big />
+        <div className="final-meta">
+          <div className="box-title">Final lead score</div>
+          {f.status === "scored" ? (
+            <>
+              <div>
+                {f.decision && <span className={`decision ${f.decision}`}>{f.decision}</span>}{" "}
+                <b>{f.classification_label || "—"}</b>
+              </div>
+              <div className="muted small">Decided by: {f.source}</div>
+            </>
+          ) : (
+            <div className="muted">{f.status === "awaiting_ai" ? "Awaiting AI analysis" : "Not scored yet"}</div>
+          )}
+        </div>
+      </div>
+      {f.explanation && <p className="final-why">{f.explanation}</p>}
+
+      <table className="breakdown">
+        <tbody>
+          <Row k="Final overall score">{f.status === "scored" ? `${f.value} / 100` : "Not scored"}</Row>
+          <Row k="Heuristic score">
+            {h ? (
+              <>
+                {h.score} / 100 <span className="muted">(threshold {h.threshold}, class {H_CLASS[h.classification] || h.classification})</span>
+              </>
+            ) : (
+              <span className="muted">Not computed (collected before heuristic screening)</span>
+            )}
+          </Row>
+          <Row k="Passed heuristic threshold">
+            {h ? <span className={`tag ${h.passed ? "ok" : "no"}`}>{h.passed ? "Yes" : "No"}</span> : "—"}
+          </Row>
+          <Row k="Gemini buyer filter">{geminiText}</Row>
+          <Row k="Sent to Groq">
+            <span className={`tag ${sentCls}`}>{sent}</span>
+          </Row>
+          <Row k="Groq AI score">
+            {groqDecided ? (
+              <>
+                {f.value} / 100 <span className="muted">({a.decision}, confidence {Math.round((a.confidence || 0) * 100)}%)</span>
+              </>
+            ) : (
+              <span className="muted">Not analysed by Groq</span>
+            )}
+          </Row>
+          <Row k="AI classification">
+            {f.classification_label ? (
+              <>
+                {f.classification_label}{" "}
+                <span className="muted">
+                  {groqDecided ? "(Groq)" : g && !g.prefilter && !g.error ? "(Gemini + rules, no Groq)" : "(rules, no AI)"}
+                </span>
+              </>
+            ) : (
+              <span className="muted">Not classified yet</span>
+            )}
+          </Row>
+          {(a.intent || a.technical_category) && (
+            <Row k="Intent / category">
+              {(a.intent || "—").replaceAll("_", " ")} · {a.technical_category || "—"}
+            </Row>
+          )}
+          <Row k="Individual post score">
+            {detail.post_score ? (
+              <>
+                {detail.post_score.score} / 100 · {detail.post_score.category_label}
+                {detail.post_score_status === "stale" && <span className="error"> (outdated)</span>}
+              </>
+            ) : (
+              <span className="muted">Not scored individually</span>
+            )}
+          </Row>
+          <Row k="Found by">
+            {kwFound ? <>keyword <b>{kwFound}</b></> : detail.extra?.query ? <>built-in query <code>{detail.extra.query}</code></> : <span className="muted">source feed</span>}
+          </Row>
+        </tbody>
+      </table>
+
+      {groqDecided && a.decision && (
+        <details open className="sub">
+          <summary>Groq scoring factors</summary>
+          <Assessment a={a} recencyNow={detail.recency_now} />
+        </details>
+      )}
+      {!groqDecided && detail.score?.assessment?.decision && (
+        <details className="sub">
+          <summary>Rule-based scoring factors</summary>
+          <Assessment a={a} recencyNow={detail.recency_now} />
+        </details>
+      )}
+      {h && (
+        <details className="sub">
+          <summary>Heuristic screening details</summary>
+          <HeuristicBox detail={detail} />
+        </details>
+      )}
+      {g && (
+        <details className="sub">
+          <summary>Gemini buyer filter details</summary>
+          <GeminiBox detail={detail} />
+        </details>
+      )}
+      {postScore}
     </div>
   );
 }

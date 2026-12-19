@@ -25,6 +25,8 @@ Progress report: `docs/06-progress-report-nov-2026.md`.
 
 **Dec 2026 (5)**: Gemini buyer filter before Groq: keyword rules + Gemini (`google-genai`, structured JSON) decide which heuristic-passed posts are real freelance/contract buyers; only those reach Groq. Setup (`GEMINI_API_KEY`), test block and results: `docs/11-gemini-buyer-filter.md`.
 
+**Dec 2026 (6)**: choose the search keywords for each collection run (adapted to every platform's search; sources that cannot search are filtered and say so), and a single final lead score in the list with the full scoring breakdown in the lead details: `docs/12-custom-keywords-final-score.md`.
+
 > **Groq key goes in `backend/.env`, not `.env.example`.** The backend never reads `.env.example`.
 
 ## Layout

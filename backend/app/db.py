@@ -10,6 +10,7 @@ labels_audit   history of manual verification decisions
 deleted_leads  tombstones of leads the user deleted (ids + content hash only) so they are not re-collected
 llm_cache      Groq classifications keyed by sha256(analysis config + post text)
 gemini_cache   Gemini buyer-filter classifications keyed by sha256(prompt version + model + post text)
+keyword_history collection keywords the user ran with (use count, last use)
 llm_usage      one document per Groq / Gemini API call: tokens, latency, status (no prompt text)
 content        content items to distribute (title, body, url, per-platform copy)
 publications   every publish attempt / manual task, per platform
@@ -56,6 +57,8 @@ def ensure_indexes(db: Database) -> None:
     db.deleted_leads.create_index([("fingerprint", ASCENDING)], name="deleted_fingerprint")
     db.llm_cache.create_index([("key", ASCENDING)], unique=True, name="uniq_cache_key")
     db.gemini_cache.create_index([("key", ASCENDING)], unique=True, name="uniq_gemini_key")
+    db.keyword_history.create_index([("key", ASCENDING)], unique=True, name="uniq_keyword")
+    db.keyword_history.create_index([("last_used", DESCENDING)], name="keyword_last_used")
     db.llm_usage.create_index([("at", DESCENDING)], name="usage_at")
     db.content.create_index([("created_at", DESCENDING)], name="created_at")
     db.publications.create_index([("content_id", ASCENDING), ("platform", ASCENDING)], name="content_platform")

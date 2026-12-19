@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 import time
+from datetime import datetime, timezone
 from typing import Iterable
 
 from ..models import RawItem
@@ -40,9 +41,19 @@ class RedditAPICollector(Collector):
             client.headers["User-Agent"] = ua
             token = self._token(client)
             client.headers["Authorization"] = f"bearer {token}"
+            seen: set[str] = set()
             for sub in subs:
-                yield from self._subreddit(client, sub, limit)
-                time.sleep(float(self.options.get("delay_seconds", 1.0)))  # stay well under rate limit
+                if not self.keywords:
+                    yield from self._subreddit(client, sub, limit)
+                    time.sleep(float(self.options.get("delay_seconds", 1.0)))  # stay well under rate limit
+                    continue
+                for kw, q in self.search_queries():   # Reddit search inside the subreddit, newest first
+                    for item in self._subreddit(client, sub, limit, query=q):
+                        if item.source_id not in seen:
+                            seen.add(item.source_id)
+                            item.extra["keyword"] = kw
+                            yield item
+                    time.sleep(float(self.options.get("delay_seconds", 1.0)))
 
     def _token(self, client) -> str:
         r = client.post(
@@ -54,8 +65,14 @@ class RedditAPICollector(Collector):
             raise CollectorError(f"Reddit OAuth failed: HTTP {r.status_code}")
         return r.json()["access_token"]
 
-    def _subreddit(self, client, sub: str, limit: int) -> Iterable[RawItem]:
-        r = client.get(f"{API}/r/{sub}/new", params={"limit": min(limit, 100), "raw_json": 1})
+    def _subreddit(self, client, sub: str, limit: int, query: str = "") -> Iterable[RawItem]:
+        if query:
+            days = (datetime.now(timezone.utc) - self.earliest()).days
+            t = "day" if days < 1 else "week" if days <= 7 else "month" if days <= 31 else "year"
+            r = client.get(f"{API}/r/{sub}/search", params={"q": query, "restrict_sr": 1, "sort": "new", "t": t,
+                                                           "limit": min(limit, 100), "raw_json": 1})
+        else:
+            r = client.get(f"{API}/r/{sub}/new", params={"limit": min(limit, 100), "raw_json": 1})
         if r.status_code == 429:
             raise CollectorError("Reddit rate limit reached")
         if r.status_code != 200:

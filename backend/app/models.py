@@ -140,3 +140,4 @@ class PipelineRunIn(BaseModel):
     start: Optional[str] = None                         # or a custom range (ISO-8601, with time zone)
     end: Optional[str] = None
     score: bool = True                                  # analyse new leads with Groq right after collecting
+    keywords: Optional[list[str]] = None                # search keywords; None/[] = built-in queries per source
