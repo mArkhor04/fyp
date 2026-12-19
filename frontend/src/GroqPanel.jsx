@@ -77,6 +77,8 @@ export default function GroqPanel({ notify }) {
 
       <ThresholdCard notify={notify} />
 
+      <GeminiSection usage={usage?.gemini} notify={notify} reload={load} />
+
       <h3>
         Usage, last 30 days <button className="ghost tiny" onClick={load}>↻</button>
       </h3>
@@ -91,7 +93,7 @@ export default function GroqPanel({ notify }) {
           <Card
             label="Rejected before Groq"
             value={fmt(usage.leads_rejected_before_groq)}
-            sub={`too old ${fmt(rej.outdated)} · no trusted date ${fmt(rej.no_trusted_date)} · duplicates ${fmt(rej.duplicates)} · rules ${fmt(usage.leads_prefiltered)}`}
+            sub={`too old ${fmt(rej.outdated)} · no trusted date ${fmt(rej.no_trusted_date)} · duplicates ${fmt(rej.duplicates)} · heuristics ${fmt(usage.leads_prefiltered)} · Gemini stage ${fmt(usage.leads_rejected_by_gemini_stage)}`}
           />
           <Card label="Posts collected" value={fmt(usage.items_collected)} sub={`${fmt(usage.leads_deferred)} deferred by limits`} />
           <Card
@@ -114,6 +116,76 @@ export default function GroqPanel({ notify }) {
         </p>
       )}
     </div>
+  );
+}
+
+// Gemini buyer filter: keyword rules + Gemini classification, between the heuristic gate and Groq.
+function GeminiSection({ usage, notify, reload }) {
+  const [st, setSt] = useState(null);
+  const [health, setHealth] = useState(null);
+  const [checking, setChecking] = useState(false);
+  useEffect(() => {
+    api.geminiStatus().then(setSt).catch(() => setSt(null));
+  }, []);
+  const check = async () => {
+    setChecking(true);
+    try {
+      const h = await api.geminiHealth();
+      setHealth(h);
+      notify(h.ok ? `Gemini answered in ${h.latency_ms} ms` : `Gemini check failed: ${h.error}`, h.ok ? "info" : "error");
+      reload();
+    } catch (e) {
+      notify(e.message, "error");
+    } finally {
+      setChecking(false);
+    }
+  };
+  return (
+    <>
+      <h3>Gemini buyer filter (before Groq)</h3>
+      {st && (
+        <p>
+          Model <code>{st.model}</code> · {st.enabled ? "enabled" : <b>disabled (GEMINI_ENABLED=false)</b>} · API key{" "}
+          {st.configured ? "loaded" : <b className="error">not set — posts go straight to Groq</b>} · up to{" "}
+          {st.max_workers} requests at a time · temperature {st.temperature}
+        </p>
+      )}
+      <button onClick={check} disabled={checking || (st && !st.configured)} style={{ marginBottom: 8 }}>
+        {checking ? "Checking…" : "Test Gemini (real request, sample buyer post)"}
+      </button>
+      {health && (
+        <div className={`runbox ${health.ok ? "completed" : "failed"}`}>
+          {health.ok ? "✓ Gemini responded" : `✕ ${health.error}`}
+          <div className="small">
+            model {health.model} · {fmt(health.latency_ms)} ms · {fmt(health.total_tokens)} tokens · attempts{" "}
+            {fmt(health.attempts)}
+            {health.ok &&
+              ` · ${health.classification.poster_role} / ${health.classification.engagement_type} · qualified: ${health.classification.is_qualified_lead}`}
+          </div>
+        </div>
+      )}
+      {usage && (
+        <div className="cards">
+          <Card
+            label="Gemini requests"
+            value={fmt(usage.requests)}
+            sub={`${fmt(usage.failed_requests)} failed · ${fmt(usage.rate_limited)} rate-limited (429)`}
+          />
+          <Card
+            label="Gemini tokens"
+            value={fmt(usage.total_tokens)}
+            sub={`${fmt(usage.input_tokens)} in · ${fmt(usage.output_tokens)} out · ${fmt(usage.thinking_tokens)} thinking`}
+          />
+          <Card label="Gemini avg response" value={usage.avg_latency_ms ? `${fmt(usage.avg_latency_ms)} ms` : "—"} />
+          <Card label="Rejected by keyword rules" value={fmt(usage.rule_rejected)} sub="never sent to Gemini or Groq" />
+          <Card
+            label="Gemini decisions"
+            value={`${fmt(usage.qualified)} qualified`}
+            sub={`${fmt(usage.not_qualified)} not qualified (not sent to Groq) · ${fmt(usage.from_cache)} from cache · ${fmt(usage.failed)} failed`}
+          />
+        </div>
+      )}
+    </>
   );
 }
 

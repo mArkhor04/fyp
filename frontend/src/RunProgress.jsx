@@ -15,6 +15,7 @@ const STAGE_LABEL = {
   score_fetch: "Retrieving leads",
   score_prepare: "Preparing posts",
   score_filter: "Heuristic gate and cache check",
+  gemini: "Gemini buyer filter",
   score_groq: "Groq analysis",
   score_results: "Saving Groq results",
   score_done: "Scoring finished",

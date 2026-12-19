@@ -10,6 +10,8 @@ feedparser>=6.0
 pyyaml>=6.0
 # LLM: Groq official SDK (replaces the local Ollama server)
 groq>=0.30
+# Gemini buyer filter (stage before Groq): Google's official Gen AI SDK, not the deprecated google-generativeai
+google-genai>=1.0
 # Google Indexing API / Search Console service-account auth
 google-auth[requests]>=2.30
 # Agent-Reach - installed from its GitHub release, NOT from PyPI (different project there)

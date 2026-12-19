@@ -33,6 +33,17 @@ class Settings(BaseSettings):
     # GitHub REST API (optional token raises the rate limit from 60 to 5000/h)
     github_token: str = ""
 
+    # Gemini (Google AI Studio) buyer-intent filter between heuristics and Groq
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-2.5-flash"
+    gemini_enabled: bool = True            # used when GEMINI_API_KEY is set; false = skip the Gemini stage
+    gemini_temperature: float = 0.1
+    gemini_max_retries: int = 4            # retries on 429 / 5xx, exponential backoff
+    gemini_backoff_seconds: float = 2.0    # first backoff delay; doubles each retry (max 60 s)
+    gemini_max_workers: int = 5            # concurrent Gemini requests in bulk runs
+    gemini_min_interval_seconds: float = 0.0  # extra spacing between requests (e.g. 6 for 10 RPM)
+    gemini_timeout: float = 30.0
+
     # Exa Search API with your own key (LinkedIn posts at volume; Agent-Reach's keyless Exa is rate-limited)
     exa_api_key: str = ""
     exa_base_url: str = "https://api.exa.ai"
