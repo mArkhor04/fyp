@@ -1,4 +1,4 @@
-"""Groq usage accounting: one document per API call in `llm_usage`, aggregated on demand.
+"""LLM usage accounting (Groq, and Gemini rows tagged provider="gemini"): one document per API call in `llm_usage`, aggregated on demand.
 
 Recorded per call (from Groq's own response): model, purpose, ok/error type,
 HTTP status, latency, prompt/completion/total tokens, cached prompt tokens,
@@ -25,14 +25,15 @@ class UsageTracker:
             self.db.llm_usage.insert_one(doc)
         except Exception:  # accounting must never break scoring
             log.exception("could not record Groq usage")
-        log.info("groq call purpose=%s model=%s ok=%s status=%s latency_ms=%s tokens=%s/%s cached=%s error=%s",
+        log.info("%s call purpose=%s model=%s ok=%s status=%s latency_ms=%s tokens=%s/%s cached=%s error=%s",
+                 call.get("provider") or "groq",
                  call.get("purpose"), call.get("model"), call.get("ok"), call.get("status_code"),
                  call.get("latency_ms"), call.get("prompt_tokens"), call.get("completion_tokens"),
                  call.get("cached_tokens"), call.get("error_type"))
 
     def tokens_since(self, since: datetime) -> int:
         rows = self.db.llm_usage.aggregate([
-            {"$match": {"at": {"$gte": since}}},
+            {"$match": {"at": {"$gte": since}, "provider": {"$ne": "gemini"}}},
             {"$group": {"_id": None, "t": {"$sum": "$total_tokens"}}}])
         return int(next(iter(rows), {}).get("t") or 0)
 
@@ -44,7 +45,11 @@ class UsageTracker:
 def usage_summary(db, since: Optional[datetime] = None) -> dict:
     """Totals for the dashboard: API calls from llm_usage, pipeline counters from score runs."""
     since = since or datetime.now(timezone.utc) - timedelta(days=30)
-    calls = list(db.llm_usage.find({"at": {"$gte": since}}))
+    every = list(db.llm_usage.find({"at": {"$gte": since}}))
+    calls = [c for c in every if c.get("provider") != "gemini"]  # Groq figures stay Groq-only
+    gem = [c for c in every if c.get("provider") == "gemini"]
+    gem_ok = [c for c in gem if c.get("ok")]
+    gem_lat = [c["latency_ms"] for c in gem_ok if c.get("latency_ms") is not None]
     ok = [c for c in calls if c.get("ok")]
     s = lambda k, rows=calls: int(sum((c.get(k) or 0) for c in rows))  # noqa: E731
     latencies = [c["latency_ms"] for c in ok if c.get("latency_ms") is not None]
@@ -82,7 +87,9 @@ def usage_summary(db, since: Optional[datetime] = None) -> dict:
         "leads_from_cache": tot("cache_hits"),
         "items_collected": int(sum(t.get("fetched") or 0 for t in collect_totals)),
         "items_rejected_at_collection": at_collection,
-        "leads_rejected_before_groq": tot("prefiltered") + tot("expired") + sum(at_collection.values()),
+        "leads_rejected_before_groq": tot("prefiltered") + tot("expired") + sum(at_collection.values())
+        + tot("gemini_prefiltered") + tot("gemini_rejected"),
+        "leads_rejected_by_gemini_stage": tot("gemini_prefiltered") + tot("gemini_rejected"),
         "leads_prefiltered": tot("prefiltered"),
         "heuristic_evaluated": tot("heuristic_evaluated"),
         "heuristic_filtered": tot("prefiltered"),
@@ -93,6 +100,23 @@ def usage_summary(db, since: Optional[datetime] = None) -> dict:
         "collection_heuristic_filtered": int(sum(t.get("heuristic_filtered") or 0 for t in collect_totals)),
         "leads_expired_before_groq": tot("expired"),
         "leads_deferred": tot("deferred"),
+        "gemini": {
+            "requests": len(gem),
+            "successful_requests": len(gem_ok),
+            "failed_requests": len(gem) - len(gem_ok),
+            "rate_limited": sum(1 for c in gem if c.get("status_code") == 429),
+            "input_tokens": s("prompt_tokens", gem),
+            "output_tokens": s("completion_tokens", gem),
+            "total_tokens": s("total_tokens", gem),
+            "thinking_tokens": s("reasoning_tokens", gem),
+            "avg_latency_ms": round(sum(gem_lat) / len(gem_lat)) if gem_lat else None,
+            "rule_rejected": tot("gemini_prefiltered"),
+            "classified": tot("gemini_classified"),
+            "from_cache": tot("gemini_cached"),
+            "not_qualified": tot("gemini_rejected"),
+            "qualified": tot("gemini_qualified"),
+            "failed": tot("gemini_failed"),
+        },
         "last_call": {k: last.get(k) for k in ("at", "model", "ok", "error_type", "latency_ms",
                                                "ratelimit_remaining_requests", "ratelimit_remaining_tokens")}
         if last else None,

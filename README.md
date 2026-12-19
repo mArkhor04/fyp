@@ -23,6 +23,8 @@ Progress report: `docs/06-progress-report-nov-2026.md`.
 
 **Dec 2026 (4)**: two-stage scoring — a heuristic filter decides which posts are worth sending to Groq (on real LinkedIn posts: −32% tokens, no lost leads): `docs/10-two-stage-scoring.md`.
 
+**Dec 2026 (5)**: Gemini buyer filter before Groq: keyword rules + Gemini (`google-genai`, structured JSON) decide which heuristic-passed posts are real freelance/contract buyers; only those reach Groq. Setup (`GEMINI_API_KEY`), test block and results: `docs/11-gemini-buyer-filter.md`.
+
 > **Groq key goes in `backend/.env`, not `.env.example`.** The backend never reads `.env.example`.
 
 ## Layout

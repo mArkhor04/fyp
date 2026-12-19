@@ -120,7 +120,7 @@ def test_scoring_progress_reports_batches_and_counts(db, settings):
     ev = [e["message"] for e in db.runs.find_one({"_id": rid})["events"]]
     assert ev[0] == "Initializing lead scoring" and ev[1] == "Retrieved 4 post(s) to process"
     assert any("4 post(s) evaluated - 3 eligible for Groq, 1 filtered" in m for m in ev)
-    assert any("Skipped 0 post(s) already analyzed" in m and "3 post(s) will be sent to Groq" in m for m in ev)
+    assert any("Skipped 0 post(s) already analyzed" in m and "3 post(s) go on to the Gemini buyer filter, then Groq" in m for m in ev)
     assert any(m.startswith("Sending batch 1/2 to Groq (2 post(s), 0/3") for m in ev)
     assert any(m.startswith("Sending batch 2/2 to Groq (1 post(s), 2/3") for m in ev)
     assert ev[-1].startswith("Scoring completed: 4 evaluated by heuristics, 1 filtered, 3 eligible for Groq - "

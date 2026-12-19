@@ -47,6 +47,8 @@ export const api = {
   leadsExportUrl: (windowParams) =>
     `${BASE}/api/leads/export/all?${new URLSearchParams({ fmt: "csv", ...clean(windowParams || {}) })}`,
   llmStatus: () => req("/api/llm/status"),
+  geminiStatus: () => req("/api/llm/gemini/status"),
+  geminiHealth: () => req("/api/llm/gemini/health", { method: "POST" }),
   platforms: () => req("/api/publishing/platforms"),
   contents: () => req("/api/content"),
   content: (id) => req(`/api/content/${id}`),

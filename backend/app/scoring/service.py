@@ -151,6 +151,114 @@ def cache_key(scorer: GroqScorer, lead: dict) -> str:
     return hashlib.sha256(f"{scorer.config_hash()}|{content}".encode()).hexdigest()
 
 
+def _gemini_post_text(lead: dict, settings: Settings) -> str:
+    from .llm import clean_for_llm
+
+    title, body = (lead.get("title") or "").strip(), lead.get("text") or ""
+    text = body if body.startswith(title) else f"{title}\n{body}"
+    return clean_for_llm(text)[: max(200, int(settings.groq_max_post_chars))]
+
+
+def _gemini_raw(c: dict) -> dict:
+    """Assessment input for a post Gemini did not qualify (never sent to Groq)."""
+    intent = {"seller": "offering_services"}.get(c.get("poster_role"), "other")
+    if c.get("engagement_type") == "full_time_job":
+        intent = "hiring_employee"
+    return {"intent": intent, "confidence": c.get("confidence_score", 0.9), "author_role": "other",
+            "reasoning": f"Not sent to Groq - Gemini: {c.get('reasoning', '')} (role {c.get('poster_role')}, "
+                         f"engagement {c.get('engagement_type')})"}
+
+
+def _gemini_stage(db, settings: Settings, to_groq: list, done: dict, progress, save, gemini=None) -> list:
+    """Rule pre-filter + Gemini classification. Returns the posts Gemini qualified (-> Groq).
+    Posts whose Gemini call failed stay pending (retried next run), never silently rejected."""
+    from .gemini_filter import GeminiClassifier, prefilter_reason
+
+    clf = gemini or GeminiClassifier(settings, usage_sink=UsageTracker(db).record)
+    if not settings.gemini_enabled or not clf.configured():
+        progress.event("gemini", "Gemini buyer filter skipped: " + (
+            "GEMINI_ENABLED=false" if not settings.gemini_enabled else "GEMINI_API_KEY is not set in backend/.env")
+            + f" - {len(to_groq)} post(s) go straight to Groq", level="warning")
+        return to_groq
+    now = datetime.now(timezone.utc)
+    survivors, need = [], []
+
+    def decide(item, c: dict, meta: dict) -> None:
+        lead, rec, key = item
+        record = {**c, **meta, "at": now}
+        if c.get("is_qualified_lead"):
+            done["gemini_qualified"] += 1
+            db.leads.update_one({"_id": lead["_id"]}, {"$set": {"gemini": record}})
+            survivors.append(item)
+        else:
+            done["gemini_rejected"] += 1
+            sc = _gate_score(lead, rec, settings, "gemini", _gemini_raw(c))
+            sc.assessment["gemini"] = record
+            save(lead, sc, rec, ai_status="gemini_rejected")
+            db.leads.update_one({"_id": lead["_id"]}, {"$set": {"gemini": record}})
+
+    for item in to_groq:
+        lead, rec, _ = item
+        text = _gemini_post_text(lead, settings)
+        reason = prefilter_reason(text)
+        if reason:
+            done["gemini_prefiltered"] += 1
+            sc = _gate_score(lead, rec, settings, "gemini-prefilter",
+                             {"intent": "offering_services" if reason.startswith("seller") else "other",
+                              "confidence": 0.9, "reasoning": f"Not sent to Gemini or Groq: {reason}"})
+            save(lead, sc, rec, ai_status="prefilter_rejected")
+            db.leads.update_one({"_id": lead["_id"]}, {"$set": {"gemini": {"prefilter": reason, "at": now}}})
+            continue
+        gkey = clf.cache_key(text)
+        hit = db.gemini_cache.find_one({"key": gkey})
+        if hit:
+            done["gemini_cached"] += 1
+            decide(item, hit["classification"], {"model": hit.get("model"), "cached": True})
+            continue
+        need.append((item, text, gkey))
+
+    progress.event("gemini", f"Gemini buyer filter: {done['gemini_prefiltered']} post(s) rejected by the rule "
+                             f"pre-filter, {done['gemini_cached']} answered from cache, {len(need)} sent to "
+                             f"Gemini ({clf.model}, up to {settings.gemini_max_workers} at a time)",
+                   current=0, total=len(need))
+    chunk = max(1, int(settings.gemini_max_workers)) * 2
+    for start in range(0, len(need), chunk):
+        part = need[start:start + chunk]
+        results = clf.classify_many([t for _, t, _ in part])
+        for (item, text, gkey), res in zip(part, results):
+            if not res.ok:
+                done["gemini_failed"] += 1
+                done["deferred"] += 1
+                db.leads.update_one({"_id": item[0]["_id"]}, {"$set": {
+                    "ai_status": "pending", "gemini": {"error": res.error, "at": now}}})
+                continue
+            done["gemini_classified"] += 1
+            c = res.classification.model_dump()
+            db.gemini_cache.update_one({"key": gkey}, {"$set": {"key": gkey, "classification": c, "model": res.model,
+                                                                "created_at": now}}, upsert=True)
+            decide(item, c, {"model": res.model, "cached": False, "tokens": res.total_tokens})
+        progress.event("gemini", f"Gemini classified {min(start + chunk, len(need))}/{len(need)} post(s): "
+                                 f"{done['gemini_qualified']} qualified buyers so far, {done['gemini_rejected']} "
+                                 f"not qualified, {done['gemini_failed']} failed",
+                       current=min(start + chunk, len(need)), total=len(need),
+                       level="warning" if done["gemini_failed"] else "info")
+        if not any(r.ok for r in results) and start + chunk < len(need):
+            # every call in this chunk failed after retries (quota / outage): stop instead of
+            # waiting through the backoff for each remaining post; they stay pending
+            rest = need[start + chunk:]
+            for item, _, _ in rest:
+                db.leads.update_one({"_id": item[0]["_id"]}, {"$set": {"ai_status": "pending"}})
+            done["gemini_failed"] += len(rest)
+            done["deferred"] += len(rest)
+            progress.event("gemini", f"Gemini stopped answering ({results[-1].error}); {len(rest)} remaining "
+                                     "post(s) stay pending for the next run", level="error")
+            break
+    progress.event("gemini", f"{len(survivors)} post(s) qualified by Gemini go on to Groq"
+                             + (f"; {done['gemini_failed']} failed Gemini call(s) stay pending for the next run"
+                                if done["gemini_failed"] else ""), current=len(need), total=len(need))
+    return survivors
+
+
 def make_scorer(db, settings: Settings) -> GroqScorer:
     tracker = UsageTracker(db)
     return GroqScorer(settings, GroqLLM(settings, usage_sink=tracker.record, budget_used=tracker.tokens_today))
@@ -159,8 +267,9 @@ def make_scorer(db, settings: Settings) -> GroqScorer:
 def score_pending(db, settings: Settings, limit: int = 200, rescore: bool = False,
                   llm: GroqScorer | None = None, now: Optional[datetime] = None,
                   window: Optional[TimeWindow] = None, run_id=None,
-                  progress: Optional[Progress] = None) -> dict:
-    """Score pending leads. `progress` receives an event at every real step."""
+                  progress: Optional[Progress] = None, gemini=None) -> dict:
+    """Score pending leads. `progress` receives an event at every real step.
+    `gemini`: a GeminiClassifier (tests); by default one is built from settings."""
     progress = progress or progress_for(db, run_id)
     progress.event("score_init", "Initializing lead scoring" + (" (re-scoring all leads)" if rescore else ""))
     threshold = effective_threshold(db, settings)
@@ -188,13 +297,16 @@ def score_pending(db, settings: Settings, limit: int = 200, rescore: bool = Fals
 
     done = {"scored": 0, "llm": 0, "heuristic": 0, "fallbacks": 0, "expired": 0, "deferred": 0,
             "prefiltered": 0, "cache_hits": 0, "groq_requests": 0, "heuristic_evaluated": 0, "eligible": 0,
-            "threshold": threshold, "qualified": 0, "uncertain": 0, "rejected": 0}
+            "threshold": threshold, "qualified": 0, "uncertain": 0, "rejected": 0,
+            "gemini_prefiltered": 0, "gemini_classified": 0, "gemini_cached": 0, "gemini_rejected": 0,
+            "gemini_qualified": 0, "gemini_failed": 0}
     started = datetime.now(timezone.utc)
     llm_error: Optional[str] = None
 
     def save(lead: dict, sc, rec: RecencyResult, cached: bool = False, ai_status: Optional[str] = None,
              h: Optional[dict] = None) -> None:
-        base = sc if sc.backend in ("heuristic", "recency-gate", "prefilter", "heuristic-filter") \
+        base = sc if sc.backend in ("heuristic", "recency-gate", "prefilter", "heuristic-filter", "gemini",
+                                    "gemini-prefilter") \
             else heuristic.score(lead, rec, settings)
         if cached:
             sc.assessment["from_cache"] = True
@@ -267,7 +379,7 @@ def score_pending(db, settings: Settings, limit: int = 200, rescore: bool = Fals
             progress.event(
                 "score_filter",
                 f"Skipped {done['cache_hits']} post(s) already analyzed (cached Groq results, no API call) - "
-                f"{len(to_groq)} post(s) will be sent to Groq (text trimmed to {settings.groq_max_post_chars} "
+                f"{len(to_groq)} post(s) go on to the Gemini buyer filter, then Groq (text trimmed to {settings.groq_max_post_chars} "
                 f"characters, {max(1, int(settings.groq_batch_size))} per request)",
                 current=len(pending) - len(to_groq), total=len(pending))
         elif done["heuristic"]:
@@ -275,6 +387,10 @@ def score_pending(db, settings: Settings, limit: int = 200, rescore: bool = Fals
                            current=len(pending), total=len(pending))
     if skipped_reason:
         progress.event("score_filter", skipped_reason, level="warning")
+
+    # ---- phase 1b: Gemini buyer-intent filter (rules, then Gemini) before Groq ----------
+    if use_llm and to_groq:
+        to_groq = _gemini_stage(db, settings, to_groq, done, progress, save, gemini)
 
     # ---- phase 2: Groq, batched ------------------------------------------------------------
     def remember(key: str, raw: dict) -> None:
@@ -369,8 +485,12 @@ def score_pending(db, settings: Settings, limit: int = 200, rescore: bool = Fals
         f"Scoring completed: {done['heuristic_evaluated']} evaluated by heuristics, {done['prefiltered']} filtered, "
         f"{done['eligible']} eligible for Groq - {done['llm']} scored by Groq in {done['groq_requests']} request(s), "
         f"{done['cache_hits']} reused from cache, {done['fallbacks']} failed AI analyses"
-        f"; {done['qualified']} qualified, {done['uncertain']} uncertain, {done['rejected']} rejected"
-        + (f"; {done['deferred']} left unscored because Groq stopped" if done["deferred"] else "")
+        + (f"; Gemini: {done['gemini_prefiltered']} rule-rejected, {done['gemini_rejected']} not qualified, "
+           f"{done['gemini_qualified']} qualified, {done['gemini_failed']} failed"
+           if any(done[k] for k in ("gemini_prefiltered", "gemini_classified", "gemini_cached", "gemini_failed"))
+           else "")
+        + f"; {done['qualified']} qualified, {done['uncertain']} uncertain, {done['rejected']} rejected"
+        + (f"; {done['deferred']} left unscored because Groq/Gemini stopped" if done["deferred"] else "")
         + (f"; {done['fallbacks']} fell back to the rule-based scorer" if done["fallbacks"] else ""),
         current=done["scored"], total=done["scored"] + done["deferred"],
         level="warning" if (llm_error or done["fallbacks"]) else "info")

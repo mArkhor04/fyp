@@ -98,12 +98,16 @@ STAGES = {
     "passed": {"heuristic.passed": True},                                   # passed the heuristic gate
     "filtered": {"ai_status": "filtered"},                                  # rejected by heuristics
     "sent": {"ai_status": "analyzed"},                                      # analyzed by Groq (or its cache)
-    "awaiting": {"ai_status": "pending"},                                   # eligible, waiting for Groq
+    "awaiting": {"ai_status": "pending"},                                   # eligible, waiting for Gemini/Groq
+    "rule_rejected": {"ai_status": "prefilter_rejected"},                   # Gemini-stage keyword pre-filter
+    "gemini_rejected": {"ai_status": "gemini_rejected"},                    # Gemini: not a qualified buyer
+    "gemini_qualified": {"gemini.is_qualified_lead": True},                 # Gemini: qualified -> Groq
     "clients": {"$or": [{"ai_status": "analyzed",
                          "score.assessment.decision": {"$in": ["qualified", "uncertain"]}},
                         {"ai_status": "pending", "heuristic.classification": "potential_client"}]},
     "not_clients": {"$or": [{"heuristic.classification": {"$in": ["job_seeker", "employment_ad",
                                                                   "discussion", "irrelevant"]}},
+                            {"ai_status": {"$in": ["prefilter_rejected", "gemini_rejected"]}},
                             {"ai_status": "analyzed", "score.assessment.decision": "rejected"}]},
 }
 
@@ -120,7 +124,7 @@ def list_leads(
     page_size: int = Query(25, ge=1, le=200),
     include_expired: bool = False,
     decision: Optional[str] = Query(None, pattern="^(qualified|uncertain|rejected)$"),
-    stage: Optional[str] = Query(None, pattern="^(passed|filtered|sent|awaiting|clients|not_clients)$"),
+    stage: Optional[str] = Query(None, pattern="^(passed|filtered|sent|awaiting|rule_rejected|gemini_rejected|gemini_qualified|clients|not_clients)$"),
     window: Optional[str] = Query(None, description="preset: " + ", ".join(WINDOW_PRESETS)),
     hours: Optional[float] = Query(None, gt=0),
     start: Optional[str] = None,
@@ -189,6 +193,12 @@ def score_one_post(lead_id: str, force: bool = False, db=Depends(get_db), s: Set
     if s.prefilter_enabled and not h["passed"] and not force:
         return jsonable({"lead_id": lead_id, "skipped": True, "heuristic": h,
                          "reason": h["explanation"] + ". Not sent to Groq - use 'Score anyway' to force it."})
+    g = lead.get("gemini") or {}
+    if not force and lead.get("ai_status") in ("prefilter_rejected", "gemini_rejected"):
+        why = (f"Rejected by the Gemini-stage keyword pre-filter ({g['prefilter']})" if g.get("prefilter")
+               else f"Gemini did not qualify this post as a buyer: {g.get('reasoning', '')}")
+        return jsonable({"lead_id": lead_id, "skipped": True, "heuristic": h, "gemini": g,
+                         "reason": why + ". Not sent to Groq - use 'Score anyway' to force it."})
     tracker = UsageTracker(db)
     llm = GroqLLM(s, usage_sink=tracker.record, budget_used=tracker.tokens_today)
     if not llm.configured():
@@ -411,6 +421,31 @@ def llm_status(s: Settings = Depends(get_settings)):
             "scoring_backend": s.scoring_backend, "batch_size": s.groq_batch_size,
             "prefilter_enabled": s.prefilter_enabled, "daily_token_budget": s.groq_daily_token_budget,
             "environment": env_diagnostics(s)}
+
+
+@router.get("/llm/gemini/status")
+def gemini_status(s: Settings = Depends(get_settings)):
+    """Gemini buyer-filter configuration (no API call, never the key itself)."""
+    return {"provider": "gemini", "configured": bool(s.gemini_api_key), "enabled": s.gemini_enabled,
+            "model": s.gemini_model, "temperature": s.gemini_temperature, "max_workers": s.gemini_max_workers,
+            "min_interval_seconds": s.gemini_min_interval_seconds, "max_retries": s.gemini_max_retries}
+
+
+@router.post("/llm/gemini/health")
+def gemini_health(db=Depends(get_db), s: Settings = Depends(get_settings)):
+    """ONE real Gemini request (a sample buyer post) to verify the key, model and JSON schema."""
+    from ..scoring.gemini_filter import SAMPLE_POSTS, GeminiClassifier
+
+    clf = GeminiClassifier(s, usage_sink=UsageTracker(db).record)
+    if not clf.configured():
+        return {"ok": False, "configured": False, "model": s.gemini_model,
+                "error": "GEMINI_API_KEY is not set in backend/.env"}
+    import time as _t
+    t0 = _t.monotonic()
+    r = clf.classify(SAMPLE_POSTS["genuine freelance buyer"])
+    return jsonable({"ok": r.ok, "configured": True, "model": r.model, "attempts": r.attempts,
+                     "latency_ms": int((_t.monotonic() - t0) * 1000), "total_tokens": r.total_tokens,
+                     "error": r.error, "classification": r.classification.model_dump()})
 
 
 @router.post("/llm/health")

@@ -14,7 +14,7 @@ GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 def settings(tmp_path):
     return Settings(use_mongomock=True, scheduler_enabled=False, recency_days=30,
                     reddit_client_id="id", reddit_client_secret="secret", scoring_backend="heuristic",
-                    groq_api_key="", groq_max_retries=0, publish_dry_run=True, _env_file=None)
+                    groq_api_key="", groq_max_retries=0, gemini_api_key="", publish_dry_run=True, _env_file=None)
 
 
 @pytest.fixture
@@ -44,6 +44,7 @@ def _no_real_services(monkeypatch):
     monkeypatch.setenv("USE_MONGOMOCK", "true")
     monkeypatch.setenv("SCHEDULER_ENABLED", "false")
     monkeypatch.setenv("GROQ_API_KEY", "")
+    monkeypatch.setenv("GEMINI_API_KEY", "")
     monkeypatch.setenv("PUBLISH_DRY_RUN", "true")
     get_settings.cache_clear()
     get_db.cache_clear()

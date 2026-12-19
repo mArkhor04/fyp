@@ -42,6 +42,9 @@ const STAGES = [
   ["filtered", "Rejected by heuristics"],
   ["sent", "Sent to Groq (analyzed)"],
   ["awaiting", "Awaiting AI analysis"],
+  ["rule_rejected", "Rejected by Gemini-stage keyword rules"],
+  ["gemini_rejected", "Rejected by Gemini (not a buyer)"],
+  ["gemini_qualified", "Qualified by Gemini (sent to Groq)"],
   ["clients", "Potential clients"],
   ["not_clients", "Job seekers / irrelevant"],
 ];
@@ -71,7 +74,19 @@ function HeuristicPill({ h }) {
 function AiCell({ lead }) {
   const st = lead.ai_status;
   if (st === "filtered") return <span className="tag muted" title="Below the heuristic threshold: not sent to Groq">not sent</span>;
-  if (st === "pending") return <span className="tag" title="Passed the heuristic filter, waiting for Groq">awaiting AI</span>;
+  if (st === "pending") return <span className="tag" title="Passed the heuristic filter, waiting for Gemini / Groq">awaiting AI</span>;
+  if (st === "prefilter_rejected")
+    return (
+      <span className="tag muted" title={`Gemini-stage keyword rules: ${lead.gemini?.prefilter || ""}. Not sent to Gemini or Groq`}>
+        rules ✕
+      </span>
+    );
+  if (st === "gemini_rejected")
+    return (
+      <span className="tag muted" title={`Gemini: ${lead.gemini?.reasoning || "not a qualified buyer"}. Not sent to Groq`}>
+        Gemini ✕
+      </span>
+    );
   if (st === "expired") return <span className="tag muted">expired</span>;
   return <ScorePill score={lead.score} />;
 }
@@ -263,7 +278,7 @@ export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) 
               </option>
             ))}
           </select>
-          <select value={filters.stage} onChange={set("stage")} title="Two-stage pipeline: heuristics first, then Groq">
+          <select value={filters.stage} onChange={set("stage")} title="Pipeline: heuristics, then keyword rules + Gemini, then Groq">
             {STAGES.map(([v, l]) => (
               <option key={v} value={v}>
                 {l}
@@ -422,6 +437,7 @@ export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) 
               )}
             </div>
             <HeuristicBox detail={detail} />
+            <GeminiBox detail={detail} />
             <PostScoreBox
               detail={detail}
               busy={scoringPost === detail.id}
@@ -434,7 +450,11 @@ export default function LeadReview({ reviewer, notify, timeWindow, reloadKey }) 
                 <div className="box-title">
                   {detail.ai_status === "filtered"
                     ? "AI lead score — not analyzed (filtered by heuristics)"
-                    : "AI lead score (Groq qualification, stage 2)"}
+                    : detail.ai_status === "prefilter_rejected"
+                      ? "AI lead score — not analyzed (rejected by the Gemini-stage keyword rules)"
+                      : detail.ai_status === "gemini_rejected"
+                        ? "AI lead score — not analyzed by Groq (Gemini: not a qualified buyer)"
+                        : "AI lead score (Groq qualification, final stage)"}
                 </div>
                 <div>
                   <b>{Math.round(detail.score.value * 100)}</b> / 100 · <code>{detail.score.backend}</code>
@@ -497,7 +517,14 @@ function Assessment({ a, recencyNow }) {
 function HeuristicBox({ detail }) {
   const h = detail.heuristic;
   if (!h) return null;
-  const sent = { analyzed: "yes", pending: "not yet (awaiting AI)", filtered: "no", expired: "no (expired)" }[
+  const sent = {
+    analyzed: "yes",
+    pending: "not yet (awaiting AI)",
+    filtered: "no",
+    expired: "no (expired)",
+    prefilter_rejected: "no (keyword rules)",
+    gemini_rejected: "no (Gemini)",
+  }[
     detail.ai_status
   ];
   return (
@@ -514,6 +541,56 @@ function HeuristicBox({ detail }) {
           {h.reasons.map((r) => (
             <li key={r}>{r}</li>
           ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+const ROLE = { buyer: "buyer", seller: "seller", other: "other" };
+const ENGAGEMENT = {
+  freelance_project: "freelance project",
+  contract_role: "contract role",
+  full_time_job: "full-time job",
+  none: "none",
+};
+
+function GeminiBox({ detail }) {
+  const g = detail.gemini;
+  if (!g) return null;
+  if (g.prefilter)
+    return (
+      <div className="scorebox heuristicbox filtered">
+        <div className="box-title">Gemini buyer filter — keyword rules (no AI)</div>
+        <p>
+          Rejected before Gemini: <b>{g.prefilter}</b>. Not sent to Gemini or Groq.
+        </p>
+      </div>
+    );
+  if (g.error)
+    return (
+      <div className="scorebox heuristicbox">
+        <div className="box-title">Gemini buyer filter</div>
+        <p className="muted">Gemini could not classify this post ({g.error}). It stays pending and is retried on the next run.</p>
+      </div>
+    );
+  const ok = g.is_qualified_lead;
+  return (
+    <div className={`scorebox heuristicbox ${ok ? "passed" : "filtered"}`}>
+      <div className="box-title">
+        Gemini buyer filter <span className="muted">({g.model || "Gemini"}{g.cached ? ", cached" : ""})</span>
+      </div>
+      <div>
+        <span className={`decision ${ok ? "qualified" : "rejected"}`}>{ok ? "qualified lead" : "not qualified"}</span> ·
+        role: <b>{ROLE[g.poster_role] || g.poster_role}</b> · engagement:{" "}
+        <b>{ENGAGEMENT[g.engagement_type] || g.engagement_type}</b> · confidence{" "}
+        <b>{Math.round((g.confidence_score || 0) * 100)}%</b> · sent to Groq: <b>{ok ? "yes" : "no"}</b>
+      </div>
+      <p>{g.reasoning}</p>
+      {(g.service_needed || g.contact_method) && (
+        <ul className="reasons">
+          {g.service_needed && <li>Service needed: {g.service_needed}</li>}
+          {g.contact_method && <li>Contact: {g.contact_method}</li>}
         </ul>
       )}
     </div>
