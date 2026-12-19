@@ -3,6 +3,14 @@ import { api } from "./api.js";
 import { PRESETS, windowLabel, windowParams, windowValid } from "./timeWindow.js";
 
 const SEL_KEY = "leadgen.selectedSources";
+const KW_KEY = "leadgen.collectionKeywords";
+const kwKey = (k) => k.replace(/\s+/g, " ").trim().toLowerCase();
+const kwClean = (k) => k.replace(/"/g, " ").replace(/\s+/g, " ").trim();
+const USES = {
+  keywords: ["searches", "kw-search"],
+  keyword_filter: ["filters only", "kw-filter"],
+  built_in: ["built-in queries", "kw-builtin"],
+};
 const STATUS_TEXT = {
   ready: "ready",
   needs_credentials: "needs credentials",
@@ -12,6 +20,15 @@ const STATUS_TEXT = {
   blocked: "blocked by policy",
   error: "error",
 };
+
+function loadKeywords() {
+  try {
+    const v = JSON.parse(localStorage.getItem(KW_KEY));
+    return Array.isArray(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
 
 function loadSelection() {
   try {
@@ -29,6 +46,31 @@ export default function CollectPanel({ timeWindow, setTimeWindow, notify, onRunS
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState({});
   const boxRef = useRef(null);
+  const [keywords, setKeywords] = useState(() => loadKeywords());
+  const [kwInfo, setKwInfo] = useState(null); // {defaults, history, initial, max_keywords, max_length}
+  const [plan, setPlan] = useState(null);
+
+  const loadKeywordInfo = useCallback(async () => {
+    try {
+      const k = await api.collectionKeywords();
+      setKwInfo(k);
+      setKeywords((cur) => (cur === null ? k.initial || [] : cur)); // first visit: last run's or defaults
+    } catch (e) {
+      notify(`Could not load keywords: ${e.message}`, "error");
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    loadKeywordInfo();
+  }, [loadKeywordInfo]);
+
+  useEffect(() => {
+    if (keywords !== null) {
+      try {
+        localStorage.setItem(KW_KEY, JSON.stringify(keywords));
+      } catch {}
+    }
+  }, [keywords]);
 
   const loadCatalog = useCallback(
     async (refresh = false) => {
@@ -73,13 +115,33 @@ export default function CollectPanel({ timeWindow, setTimeWindow, notify, onRunS
   const clearAll = () => setSelected([]);
   const byId = Object.fromEntries(sources.map((s) => [s.id, s]));
   const notReady = sel.filter((id) => byId[id] && !byId[id].selectable);
+  const kws = keywords || [];
+
+  // What each selected source will do with the keywords (no network call on the backend)
+  const selKey = sel.join("|");
+  const kwKeyStr = kws.join("|");
+  useEffect(() => {
+    if (!sel.length) return setPlan(null);
+    let alive = true;
+    const t = setTimeout(() => {
+      api
+        .keywordPlan(sel, kws)
+        .then((p) => alive && setPlan(p))
+        .catch(() => alive && setPlan(null));
+    }, 250);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+  }, [selKey, kwKeyStr]);
 
   const start = async () => {
     if (!sel.length) return notify("Select at least one source", "error");
     if (!windowValid(timeWindow)) return notify("Choose a valid custom time range", "error");
     setBusy(true);
     try {
-      const r = await api.runPipeline(sel, windowParams(timeWindow));
+      const r = await api.runPipeline(sel, windowParams(timeWindow), kws);
+      loadKeywordInfo(); // history now includes this run's keywords
       const notReady = Object.keys(r.not_ready || {});
       if (notReady.length) notify(`Not usable now and skipped: ${notReady.join(", ")}`, "error");
       onRunStarted?.(r.run_id); // live progress is shown by the run panel
@@ -201,6 +263,22 @@ export default function CollectPanel({ timeWindow, setTimeWindow, notify, onRunS
         </button>
       </div>
 
+      <KeywordEditor
+        keywords={kws}
+        setKeywords={setKeywords}
+        info={kwInfo}
+        notify={notify}
+        onForget={async (k) => {
+          try {
+            await api.forgetKeyword(k);
+            loadKeywordInfo();
+          } catch (e) {
+            notify(e.message, "error");
+          }
+        }}
+      />
+      <KeywordPlan plan={plan} keywords={kws} />
+
       <div className="muted small selected-line">
         {sel.length ? (
           <>Selected: {sel.map((id) => byId[id]?.label || id).join(", ")}</>
@@ -217,6 +295,163 @@ export default function CollectPanel({ timeWindow, setTimeWindow, notify, onRunS
   );
 }
 
+// Keywords for the next collection: add (Enter, comma or the button), remove (×), edit (click a
+// keyword), reuse from history, reset to the defaults. Validation mirrors the backend.
+function KeywordEditor({ keywords, setKeywords, info, notify, onForget }) {
+  const [draft, setDraft] = useState("");
+  const [err, setErr] = useState("");
+  const max = info?.max_keywords || 10;
+  const maxLen = info?.max_length || 100;
+
+  const add = (raw) => {
+    const parts = raw.split(/[,\n]/).map(kwClean);
+    let next = [...keywords];
+    const problems = [];
+    if (parts.every((p) => !p)) problems.push("Type a keyword first (empty keywords are not allowed)");
+    for (const k of parts) {
+      if (!k) continue;
+      if (k.length < 2) problems.push(`"${k}" is too short`);
+      else if (k.length > maxLen) problems.push(`"${k.slice(0, 20)}…" is longer than ${maxLen} characters`);
+      else if (next.some((x) => kwKey(x) === kwKey(k))) problems.push(`"${k}" is already in the list`);
+      else if (next.length >= max) problems.push(`At most ${max} keywords per run`);
+      else next.push(k);
+    }
+    setKeywords(next);
+    setErr(problems.join(" · "));
+    if (next.length !== keywords.length) setDraft("");
+  };
+  const remove = (k) => setKeywords(keywords.filter((x) => x !== k));
+  const edit = (k) => {
+    remove(k);
+    setDraft(k);
+    setErr("");
+  };
+  const unused = (info?.history || []).filter((h) => !keywords.some((k) => kwKey(k) === kwKey(h.keyword)));
+  const sameAsDefaults =
+    info && keywords.length === info.defaults.length && keywords.every((k, i) => kwKey(k) === kwKey(info.defaults[i]));
+
+  return (
+    <div className="keywords">
+      <div className="kw-row">
+        <b className="small">Search keywords</b>
+        <input
+          value={draft}
+          placeholder="e.g. react native app, Power BI dashboard — press Enter"
+          aria-label="Add a search keyword"
+          maxLength={maxLen * 4}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            setErr("");
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === ",") {
+              e.preventDefault();
+              add(draft);
+            } else if (e.key === "Backspace" && !draft && keywords.length) {
+              edit(keywords[keywords.length - 1]);
+            }
+          }}
+        />
+        <button className="ghost" onClick={() => add(draft)} disabled={keywords.length >= max}>
+          Add
+        </button>
+        {info && !sameAsDefaults && (
+          <button className="ghost tiny" onClick={() => (setKeywords(info.defaults), setErr(""))}
+                  title={`Defaults: ${info.defaults.join(", ")}`}>
+            Reset to defaults
+          </button>
+        )}
+        {keywords.length > 0 && (
+          <button className="ghost tiny" onClick={() => (setKeywords([]), setErr(""))}
+                  title="No keywords: every source runs its built-in queries">
+            Clear all
+          </button>
+        )}
+      </div>
+      {err && <div className="error small">{err}</div>}
+      <div className="kw-chips" aria-label="Keywords for the next collection">
+        {keywords.map((k) => (
+          <span key={k} className="kw-chip">
+            <button className="kw-text" title="Click to edit" onClick={() => edit(k)}>
+              {k}
+            </button>
+            <button className="kw-x" aria-label={`Remove keyword ${k}`} title="Remove" onClick={() => remove(k)}>
+              ×
+            </button>
+          </span>
+        ))}
+        <span className="muted small">
+          {keywords.length
+            ? `${keywords.length}/${max} keyword(s) will be used for the next collection`
+            : "No keywords: every source uses its built-in search queries"}
+        </span>
+      </div>
+      {unused.length > 0 && (
+        <div className="kw-history small">
+          <span className="muted">Recent:</span>
+          {unused.slice(0, 12).map((h) => (
+            <span key={h.keyword} className="kw-chip recent">
+              <button className="kw-text" title={`Used ${h.uses}× — click to add`} onClick={() => add(h.keyword)}>
+                + {h.keyword}
+              </button>
+              <button className="kw-x" aria-label={`Forget keyword ${h.keyword}`} title="Remove from history"
+                      onClick={() => onForget(h.keyword)}>
+                ×
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function KeywordPlan({ plan, keywords }) {
+  if (!plan?.sources?.length) return null;
+  const limited = plan.sources.filter((s) => s.uses !== "keywords" || s.limitation);
+  return (
+    <details className="kw-plan">
+      <summary className="small">
+        How the selected sources use {keywords.length ? "these keywords" : "their built-in queries"}
+        {keywords.length > 0 && limited.length > 0 && (
+          <span className="error"> · {limited.length} source(s) with limitations</span>
+        )}
+      </summary>
+      <table className="mini">
+        <tbody>
+          {plan.sources.map((s) => {
+            const [txt, cls] = USES[s.uses] || [s.uses, ""];
+            return (
+              <tr key={s.source}>
+                <td>
+                  <b>{s.label}</b>
+                </td>
+                <td>
+                  <span className={`kw-mode ${cls}`}>{txt}</span>
+                </td>
+                <td className="small">
+                  {s.how}
+                  {s.limitation && <div className="error">⚠ {s.limitation}</div>}
+                  {s.queries?.length > 0 && (
+                    <ul className="kw-queries">
+                      {s.queries.map((q, i) => (
+                        <li key={i}>
+                          <code>{q}</code>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {s.filter && <div>Keeps posts containing: {s.filter.join(", ")}</div>}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </details>
+  );
+}
+
 export function RunStatus({ run }) {
   const t = run.collect_totals || {};
   const s = run.score_totals || {};
@@ -230,6 +465,7 @@ export function RunStatus({ run }) {
         {run.status === "running" ? `Running — ${run.stage}` : run.status.replaceAll("_", " ")}
       </b>{" "}
       · {run.window_label}
+      {run.keywords && <> · {run.keywords.length ? `keywords: ${run.keywords.join(", ")}` : "built-in queries"}</>}
       {run.collect_totals && (
         <div>
           Fetched {t.fetched || 0} · new leads {t.inserted || 0} · rejected by recency {rejected} (no trusted

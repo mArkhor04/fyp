@@ -272,7 +272,8 @@ class AgentReachCollector(Collector):
     channel / action     web search (default) | reddit/twitter/facebook search | v2ex node
     backend              public-web for reddit/facebook, public-web or opencli for twitter
     linkedin_posts       restrict web search to public LinkedIn posts with an activity ID
-    queries              search queries (search actions)
+    queries              built-in search queries (search actions); replaced by the run's
+                         keywords when the user chose some (see collectors.keywords)
     nodes                V2EX node names (v2ex node), e.g. ["outsourcing"]
     limit                results per query / node (default 10)
     exclude_hosts        extra domains to drop in addition to job boards and marketplaces
@@ -331,13 +332,17 @@ class AgentReachCollector(Collector):
                 if not url:
                     continue
                 got += 1
+                # V2EX has no search: with keywords, keep only board posts that contain one
+                hits = self.keyword_filter(f"{it.get('title') or ''}\n{it.get('text') or ''}")
+                if hits == []:
+                    continue
                 yield RawItem(
                     source=self.name, source_id=url, url=url, title=(it.get("title") or "").strip() or url,
                     text=(it.get("text") or "")[:20000], author=it.get("author"),
                     posted_at=parse_publication_date(it.get("published_at")),
                     date_source="platform_created" if it.get("published_at") else None,
                     extra={"agent_reach_channel": "v2ex", "collected_via": "agent-reach v2ex node",
-                           "node": node, "site": "v2ex.com"},
+                           "node": node, "site": "v2ex.com", **({"keywords_matched": hits} if hits else {})},
                 )
         if errors and not got:
             raise CollectorError("; ".join(dict.fromkeys(errors))[:500])
@@ -359,7 +364,7 @@ class AgentReachCollector(Collector):
         cutoff = self.earliest()
         suffix = now.strftime(" %B %Y") if o.get("add_current_month") else ""
 
-        for query in o.get("queries", []):
+        for kw, query in self.search_queries():
             q = f"{query}{suffix}"
             if linkedin_posts:
                 q = f"site:linkedin.com/posts/ {q} in published posts since {cutoff.date()}"
@@ -437,7 +442,7 @@ class AgentReachCollector(Collector):
                     posted_at=published,
                     date_source=date_source,
                     extra={"agent_reach_channel": channel, "collected_via": via,
-                           "query": q, "site": _host(url),
+                           "query": q, "site": _host(url), **({"keyword": kw} if kw else {}),
                            "index_date": index_date.isoformat() if index_date else None},
                 )
         if errors and not seen:

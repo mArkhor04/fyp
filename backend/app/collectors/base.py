@@ -36,6 +36,27 @@ class Collector(ABC):
         # TimeWindow of the current run (set by run_collection); collectors use it to
         # skip obviously old results early. The binding check is pipeline.recency.
         self.window = None
+        # Keywords chosen in the dashboard for this run (validated, see collectors.keywords).
+        # Empty = the source's built-in queries from sources.yaml.
+        self.keywords: list[str] = []
+
+    def search_queries(self, default: Optional[list[str]] = None) -> list[tuple[Optional[str], str]]:
+        """[(keyword or None, query)]: the run's keywords in this platform's query format,
+        or the built-in queries (keyword None) when the run has no keywords."""
+        from .keywords import keyword_queries
+
+        if self.keywords:
+            return keyword_queries(self.kind, self.options, self.keywords)
+        return [(None, q) for q in (self.options.get("queries") or default or [])]
+
+    def keyword_filter(self, text: str) -> Optional[list[str]]:
+        """For sources that cannot search: None = keep the post (no keywords this run);
+        [] = drop it (no keyword in it); [kw, ...] = keep it, these keywords matched."""
+        from .keywords import matching_keywords
+
+        if not self.keywords:
+            return None
+        return matching_keywords(text, self.keywords)
 
     def earliest(self):
         """Earliest acceptable publication time for this run (UTC)."""

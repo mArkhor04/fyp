@@ -27,7 +27,7 @@ class GitHubIssuesCollector(Collector):
     kind = "github_issues"
 
     def collect(self) -> Iterable[RawItem]:
-        queries = self.options.get("queries", DEFAULT_QUERIES)
+        queries = self.search_queries(DEFAULT_QUERIES)
         # Coarse server-side pre-filter (date granularity); the exact window is
         # enforced afterwards by pipeline.recency for every item.
         since = self.earliest().date().isoformat()
@@ -36,7 +36,7 @@ class GitHubIssuesCollector(Collector):
             client.headers["Accept"] = "application/vnd.github+json"
             if self.settings.github_token:
                 client.headers["Authorization"] = f"Bearer {self.settings.github_token}"
-            for q in queries:
+            for kw, q in queries:
                 r = client.get(
                     f"{API}/search/issues",
                     params={"q": f"{q} created:>={since}", "sort": "created", "order": "desc", "per_page": per_page},
@@ -59,5 +59,5 @@ class GitHubIssuesCollector(Collector):
                         date_source="platform_created",
                         extra={"repo": it.get("repository_url", "").removeprefix(f"{API}/repos/"),
                                "labels": [lb.get("name") for lb in it.get("labels", [])],
-                               "query": q},
+                               "query": q, **({"keyword": kw} if kw else {})},
                     )

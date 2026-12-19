@@ -6,6 +6,7 @@ const STAGE_LABEL = {
   queued: "Waiting to start",
   init: "Initializing collection",
   sources: "Loading sources",
+  keywords: "Preparing keyword searches",
   agent_reach: "Connecting to Agent-Reach",
   collecting: "Collecting posts",
   processing: "Normalizing and de-duplicating",
@@ -95,6 +96,12 @@ export default function RunProgress({ runId, onFinished, onClose, notify }) {
           {kind} — {running ? STAGE_LABEL[stage] || stage : run.status.replaceAll("_", " ")}
         </b>
         {run.window_label && <span className="muted small"> · {run.window_label}</span>}
+        {run.kind === "pipeline" && (
+          <span className="muted small">
+            {" "}
+            · {run.keywords?.length ? `keywords: ${run.keywords.join(", ")}` : "built-in queries"}
+          </span>
+        )}
         {!running && (
           <button className="ghost tiny" onClick={onClose} title="Hide this panel">
             Close

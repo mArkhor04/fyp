@@ -28,8 +28,13 @@ export const api = {
   openXLogin: () => req("/api/lead-sources/x/login", { method: "POST" }),
   testSource: (id, windowParams) =>
     req(`/api/lead-sources/${encodeURIComponent(id)}/test?${new URLSearchParams(clean(windowParams))}`, { method: "POST" }),
-  runPipeline: (sources, windowParams) =>
-    req("/api/pipeline/run", { method: "POST", body: JSON.stringify({ sources, ...windowParams }) }),
+  runPipeline: (sources, windowParams, keywords = []) =>
+    req("/api/pipeline/run", { method: "POST", body: JSON.stringify({ sources, keywords, ...windowParams }) }),
+  collectionKeywords: () => req("/api/collection/keywords"),
+  keywordPlan: (sources, keywords) =>
+    req("/api/collection/keywords/plan", { method: "POST", body: JSON.stringify({ sources, keywords }) }),
+  forgetKeyword: (keyword) =>
+    req(`/api/collection/keywords/history?${new URLSearchParams({ keyword })}`, { method: "DELETE" }),
   run: (id, after = 0) => req(`/api/runs/${id}?after=${after}`),
   activeRun: () => req("/api/runs/active"),
   heuristicSettings: (preview) => req(`/api/settings/heuristic${preview !== undefined ? `?preview=${preview}` : ""}`),

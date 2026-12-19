@@ -55,7 +55,7 @@ class ExaSearchCollector(Collector):
         errors: list[str] = []
         with self.http() as client:
             client.headers["Authorization"] = f"Bearer {s.exa_api_key}"
-            for qi, q in enumerate(o.get("queries", [])):
+            for qi, (kw, q) in enumerate(self.search_queries()):
                 if qi:
                     time.sleep(float(o.get("delay_seconds", 1.0)))
                 body = {"query": q, "type": o.get("search_type", "auto"), "numResults": num,
@@ -90,6 +90,7 @@ class ExaSearchCollector(Collector):
                         posted_at=published,
                         date_source="platform_id" if published else None,
                         extra={"collected_via": "exa search api", "query": q, "site": "linkedin.com",
+                               **({"keyword": kw} if kw else {}),
                                "index_date": it.get("publishedDate"), "platform": "linkedin"},
                     )
         if errors and not seen:

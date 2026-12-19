@@ -234,12 +234,18 @@ def _source_label(settings: Settings, name: str) -> str:
 
 def run_collection(db, settings: Settings, only: list[str] | None = None,
                    collectors: list[Collector] | None = None, window: Optional[TimeWindow] = None,
-                   run_id=None, progress: Optional[Progress] = None) -> RunReport:
+                   run_id=None, progress: Optional[Progress] = None,
+                   keywords: Optional[list[str]] = None) -> RunReport:
     """Collect from the selected sources (`only`; None = sources enabled in sources.yaml)
     within `window` (None = last RECENCY_DAYS). Every source is attempted on its own:
     an unknown, blocked or failing source is reported, never fatal for the others.
 
-    `progress` receives an event at every real step (see pipeline.progress)."""
+    `progress` receives an event at every real step (see pipeline.progress).
+    `keywords` (validated, see collectors.keywords) replace the built-in queries of every
+    source that can search, and filter the sources that cannot; None/[] = built-in queries."""
+    from ..collectors.keywords import plan_for
+
+    keywords = list(keywords or [])
     progress = progress or progress_for(db, run_id)
     window = window or TimeWindow.last_days(settings.recency_days)
     from ..scoring.screening import effective_threshold
@@ -257,6 +263,21 @@ def run_collection(db, settings: Settings, only: list[str] | None = None,
             progress.event("sources", f"{_source_label(settings, name)} cannot run: {problem}",
                            source=name, level="warning")
     labels = {c.name: _source_label(settings, c.name) for c in collectors}
+    plans = {c.name: plan_for(c.kind, c.options, keywords) for c in collectors}
+    if keywords:
+        progress.event("keywords", f"Using {len(keywords)} keyword(s): " + ", ".join(f"'{k}'" for k in keywords))
+        for c in collectors:
+            pl = plans[c.name]
+            if pl["uses"] == "keywords":
+                msg = f"{labels[c.name]}: searches {len(pl['queries'])} keyword quer(ies) - {pl['how']}"
+            elif pl["uses"] == "keyword_filter":
+                msg = f"{labels[c.name]}: cannot search by keyword - {pl['how']}"
+            else:
+                msg = f"{labels[c.name]}: does not use keywords, built-in queries"
+            progress.event("keywords", msg + (f" ({pl['limitation']})" if pl.get("limitation") else ""),
+                           source=c.name, level="warning" if pl["uses"] != "keywords" else "info")
+    else:
+        progress.event("keywords", "No keywords chosen: every source uses its built-in search queries")
     progress.event("sources", f"{len(collectors)} source(s) to collect: " + (", ".join(labels.values()) or "none"),
                    current=0, total=len(collectors))
     if any(c.kind == "agent_reach" for c in collectors):
@@ -271,6 +292,7 @@ def run_collection(db, settings: Settings, only: list[str] | None = None,
     for i, c in enumerate(collectors, 1):
         stats = report.sources.setdefault(c.name, SourceStats())
         c.window = window
+        c.keywords = keywords
         label = labels[c.name]
         progress.event("collecting", f"Collecting posts from {label} ({i}/{total})",
                        current=i - 1, total=total, source=c.name)
@@ -326,7 +348,8 @@ def run_collection(db, settings: Settings, only: list[str] | None = None,
                    + (f"; failed: {', '.join(failed)}" if failed else ""),
                    current=total, total=total, level="warning" if failed else "info")
     doc = {**report.to_doc(), "window": window.to_dict(), "window_label": window.describe(),
-           "selected_sources": only}
+           "selected_sources": only, "keywords": keywords,
+           "keyword_plan": {name: {k: v for k, v in pl.items() if k != "how"} for name, pl in plans.items()}}
     if run_id is not None:
         db.runs.update_one({"_id": run_id}, {"$set": {"collect": doc}})
     else:
